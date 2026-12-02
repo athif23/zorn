@@ -30,30 +30,53 @@ All models below use unmodified standard `.tla` specifications (from [`tlaplus/E
 
 Also verified on `DieHard` (6-step optimal trace in 0.07 ms), `MissionariesAndCannibals` (11-step optimal trace in 4.3 ms), and `Peterson` (exact 42 states / 76 transitions in 0.08 ms engine time).
 
-## Quickstart
+## Install
+
+### Prebuilt Binaries (No Rust Required)
+
+Download the archive for your platform (Linux x64, Windows x64, macOS arm64 / x64) from [GitHub Releases](https://github.com/athif23/zorn/releases), extract `zorn` (`zorn.exe` on Windows), and place it on your `PATH`.
+
+### With Cargo
 
 ```bash
+# From crates.io (compiles offline in seconds with zero external dependencies)
+cargo install zorn
+
+# Or fetch the prebuilt GitHub Release binary directly with cargo-binstall
+cargo binstall zorn
+
+# Or install the latest commit from GitHub
+cargo install --git https://github.com/athif23/zorn
+```
+
+### Build From Source
+
+```bash
+git clone https://github.com/athif23/zorn.git
+cd zorn
 cargo test --release
 cargo build --release
 ```
+
+## Quickstart
 
 ### Standalone Checks (No External Tools)
 
 ```bash
 # Two-Phase Commit (6 RMs, 50,816 states)
-./target/release/zorn check examples/two_phase_commit.tla examples/two_phase_commit_6rm.cfg -workers auto
+zorn check examples/two_phase_commit.tla examples/two_phase_commit_6rm.cfg -workers auto
 
 # EWD840 termination detection with WF_vars liveness (786,942 states)
-./target/release/zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto
+zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto
 
 # DiningPhilosophers with 11 SF_vars strong fairness constraints
-./target/release/zorn check benchmarks/specs/DiningPhilosophers.tla benchmarks/specs/DiningPhilosophers_N11.cfg --int-width 8 -workers auto
+zorn check benchmarks/specs/DiningPhilosophers.tla benchmarks/specs/DiningPhilosophers_N11.cfg --int-width 8 -workers auto
 
 # Low-RAM fingerprint-only mode (33.7 MB RAM for 786,942 states / 26.5M transitions)
-./target/release/zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto --low-mem
+zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto --low-mem
 
 # Buggy spec (prints shortest TLA+ counterexample trace)
-./target/release/zorn check examples/bank_transfer_buggy.tla examples/bank_transfer_buggy.cfg
+zorn check examples/bank_transfer_buggy.tla examples/bank_transfer_buggy.cfg
 ```
 
 ### Symbolic IC3/PDR & BTOR2 Export
@@ -62,10 +85,10 @@ Zorn auto-detects `rIC3`, `pono`, and `btormc` via `ZORN_SOLVER`, `PATH`, or `OS
 
 ```bash
 # Prove 64-bit BankTransfer unbounded safe (portfolio Native + IC3)
-./target/release/zorn check examples/bank_transfer_64bit.tla --engine auto
+zorn check examples/bank_transfer_64bit.tla --engine auto
 
 # Export standalone BTOR2
-./target/release/zorn compile examples/two_phase_commit.tla examples/two_phase_commit.cfg -o two_phase_commit.btor2
+zorn compile examples/two_phase_commit.tla examples/two_phase_commit.cfg -o two_phase_commit.btor2
 ```
 
 ## CLI Usage

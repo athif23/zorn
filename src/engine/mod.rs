@@ -376,15 +376,13 @@ impl<'a> NativeEngine<'a> {
         let mut guard_nes = vec![Vec::new(); n];
         let mut invisible = vec![false; n];
 
-        for i in 0..n {
-            let a = &sys.actions[i];
+        for (i, a) in sys.actions.iter().enumerate() {
             invisible[i] = !a.writes.iter().any(|w| inv_vars.contains(w));
 
-            for j in 0..n {
+            for (j, b) in sys.actions.iter().enumerate() {
                 if i == j {
                     continue;
                 }
-                let b = &sys.actions[j];
                 let a_hits_b = a
                     .writes
                     .iter()
@@ -404,8 +402,8 @@ impl<'a> NativeEngine<'a> {
                 let mut c_reads = BTreeSet::new();
                 conj.collect_reads(&mut c_reads);
                 let mut writers = Vec::new();
-                for j in 0..n {
-                    if i != j && sys.actions[j].writes.iter().any(|w| c_reads.contains(w)) {
+                for (j, b) in sys.actions.iter().enumerate() {
+                    if i != j && b.writes.iter().any(|w| c_reads.contains(w)) {
                         writers.push(j);
                     }
                 }

@@ -4,20 +4,20 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use kestrel::{
+use zorn::{
     compile_files, run_solver, CheckOutcome, LowerOptions, NativeEngine, NativeOptions,
     NativeOutcome,
 };
 
 fn print_usage() {
     eprintln!(
-        "Kestrel {} - Fast TLA+ Compiler & Verification Engine",
+        "Zorn {} - Fast TLA+ Compiler & Verification Engine",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  kestrel check   <spec.tla> [<spec.cfg>] [options]");
-    eprintln!("  kestrel compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]");
+    eprintln!("  zorn check   <spec.tla> [<spec.cfg>] [options]");
+    eprintln!("  zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]");
     eprintln!();
     eprintln!("Options:");
     eprintln!("  -config, --config <file>    Path to .cfg file (defaults to <spec>.cfg)");
@@ -99,7 +99,7 @@ fn main() {
             return;
         }
         "-V" | "--version" => {
-            println!("kestrel {}", env!("CARGO_PKG_VERSION"));
+            println!("zorn {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         _ => {}
@@ -265,7 +265,7 @@ fn main() {
     };
 
     println!(
-        "[kestrel] Compiled '{}' in {:.2} ms | {} vars ({} bits) | {} actions | {} action props | {} liveness ({} WF) | POR independence: {:.1}%",
+        "[zorn] Compiled '{}' in {:.2} ms | {} vars ({} bits) | {} actions | {} action props | {} liveness ({} WF) | POR independence: {:.1}%",
         flat.module_name,
         compile_ms,
         flat.vars.len(),
@@ -278,7 +278,7 @@ fn main() {
     );
     if !flat.skipped_properties.is_empty() {
         println!(
-            "[kestrel] Note: skipped {} liveness/temporal properties (not checked yet): {}",
+            "[zorn] Note: skipped {} liveness/temporal properties (not checked yet): {}",
             flat.skipped_properties.len(),
             flat.skipped_properties.join(", ")
         );
@@ -296,7 +296,7 @@ fn main() {
                 process::exit(1);
             }
             println!(
-                "[kestrel] Wrote {} BTOR2 nodes to {}",
+                "[zorn] Wrote {} BTOR2 nodes to {}",
                 btor.node_count,
                 dest.display()
             );
@@ -314,7 +314,7 @@ fn main() {
                         };
                         if stats.liveness_checked > 0 {
                             println!(
-                                "[kestrel] SAFE (exhaustive {}) in {:.2} ms (liveness: {:.2} ms, {} props) | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
+                                "[zorn] SAFE (exhaustive {}) in {:.2} ms (liveness: {:.2} ms, {} props) | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
                                 stats.mode,
                                 stats.elapsed_ms,
                                 stats.liveness_ms,
@@ -326,7 +326,7 @@ fn main() {
                             );
                         } else {
                             println!(
-                                "[kestrel] SAFE (exhaustive {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
+                                "[zorn] SAFE (exhaustive {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
                                 stats.mode,
                                 stats.elapsed_ms,
                                 stats.states_explored,
@@ -344,7 +344,7 @@ fn main() {
                             0.0
                         };
                         println!(
-                            "[kestrel] NO BUG FOUND (bounded {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | tip: use --engine ic3 for unbounded proof",
+                            "[zorn] NO BUG FOUND (bounded {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | tip: use --engine ic3 for unbounded proof",
                             stats.mode,
                             stats.elapsed_ms,
                             stats.states_explored,
@@ -358,7 +358,7 @@ fn main() {
                         stats,
                     } => {
                         println!(
-                            "[kestrel] UNSAFE: violated {} (found via {} in {:.2} ms after {} transitions)",
+                            "[zorn] UNSAFE: violated {} (found via {} in {:.2} ms after {} transitions)",
                             violated_property, stats.mode, stats.elapsed_ms, stats.transitions_fired
                         );
                         for (step, (act, vars)) in trace.iter().enumerate() {
@@ -384,14 +384,14 @@ fn main() {
                 match run_solver(&solver_bin, &tmp_path, &btor.state_symbols) {
                     Ok(CheckOutcome::Safe) => {
                         println!(
-                            "[kestrel] SAFE (proven by '{}' in {:.2} ms)",
+                            "[zorn] SAFE (proven by '{}' in {:.2} ms)",
                             solver_bin,
                             t1.elapsed().as_secs_f64() * 1000.0
                         );
                     }
                     Ok(CheckOutcome::Unsafe { trace }) => {
                         println!(
-                            "[kestrel] UNSAFE (counterexample found by '{}' in {:.2} ms)",
+                            "[zorn] UNSAFE (counterexample found by '{}' in {:.2} ms)",
                             solver_bin,
                             t1.elapsed().as_secs_f64() * 1000.0
                         );
@@ -405,13 +405,13 @@ fn main() {
                     }
                     Ok(CheckOutcome::Unknown(msg)) => {
                         eprintln!(
-                            "[kestrel] Solver '{}' returned unknown output:\n{}",
+                            "[zorn] Solver '{}' returned unknown output:\n{}",
                             solver_bin, msg
                         );
                         process::exit(3);
                     }
                     Err(e) => {
-                        eprintln!("[kestrel] {}", e);
+                        eprintln!("[zorn] {}", e);
                         process::exit(1);
                     }
                 }

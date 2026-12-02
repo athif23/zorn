@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use kestrel::{
+use zorn::{
     compile_files, decode_btor2_witness, emit_btor2, ir::ScalarType, lower_to_flat_ir,
     parse_config, parse_module, FlatSystem, LowerOptions, NativeEngine, NativeOptions,
     NativeOutcome,
@@ -175,7 +175,7 @@ b0
 1 0 msgCommit#0
 2 0000000000000000000000000000000000111011100110101100101000000000 alice#0
 @0
-0 0 __kestrel_act_id@0
+0 0 __zorn_act_id@0
 #1
 0 01 rmState__rm1#1
 1 1 msgCommit#1

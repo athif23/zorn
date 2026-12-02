@@ -1,11 +1,11 @@
-# Contributing to Kestrel
+# Contributing to Zorn
 
-Thank you for your interest in contributing to Kestrel.
+Thank you for your interest in contributing to Zorn.
 
 ## Design Principles
 
-1. **Standard TLA+ only:** Every `.tla` and `.cfg` specification supported by Kestrel must remain valid standard TLA+ in TLC. Avoid custom syntax or Kestrel-only annotations.
-2. **Zero runtime/crate dependencies:** Kestrel compiles with only the Rust standard library (`std`) for fast, offline builds across Windows, Linux, and macOS.
+1. **Standard TLA+ only:** Every `.tla` and `.cfg` specification supported by Zorn must remain valid standard TLA+ in TLC. Avoid custom syntax or Zorn-only annotations.
+2. **Zero runtime/crate dependencies:** Zorn compiles with only the Rust standard library (`std`) for fast, offline builds across Windows, Linux, and macOS.
 3. **Verify soundness:** Whenever you add a language feature or engine optimization, include integration tests in `tests/integration_tests.rs` covering both passing models and failing models (bug detection).
 
 ## Local Checks

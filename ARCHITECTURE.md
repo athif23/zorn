@@ -1,8 +1,8 @@
-# Kestrel Architecture
+# Zorn Architecture
 
 ## Design Principle
 
-Standard TLA+ models state transitions in untyped ZF set theory, which forces general-purpose explicit-state checkers to allocate heap objects and hash maps at every step. Kestrel keeps **100% standard TLA+ syntax** and statically recovers a **fixed-width, hardware-native transition IR (`FlatSystem`)** from `Init` and `CONSTANTS`.
+Standard TLA+ models state transitions in untyped ZF set theory, which forces general-purpose explicit-state checkers to allocate heap objects and hash maps at every step. Zorn keeps **100% standard TLA+ syntax** and statically recovers a **fixed-width, hardware-native transition IR (`FlatSystem`)** from `Init` and `CONSTANTS`.
 
 The same compiled `FlatSystem` drives both verification backends:
 
@@ -62,7 +62,7 @@ Every reachable state is packed tightly into a fixed-size `[u64; W]` array (`W =
 - **`--low-mem` mode** stores only 128-bit dual fingerprints in the 64 sharded visited sets and frees each completed BFS level immediately after expanding it, cutting peak RAM by ~3x to 4x on multi-million-state runs.
 
 ### Native Liveness & Weak Fairness (`~>`, `WF_vars`)
-When a specification includes leads-to properties (`P ~> Q` or `\A x \in S : P(x) ~> Q(x)`), Kestrel records a compact 4-byte-per-edge Compressed Sparse Row (CSR) transition graph during parallel BFS, evaluates `P`, `Q`, and `WF_vars` enablement/action masks per state/edge, and runs iterative Tarjan SCC decomposition over the `~Q` subgraph reachable from `P /\ ~Q`:
+When a specification includes leads-to properties (`P ~> Q` or `\A x \in S : P(x) ~> Q(x)`), Zorn records a compact 4-byte-per-edge Compressed Sparse Row (CSR) transition graph during parallel BFS, evaluates `P`, `Q`, and `WF_vars` enablement/action masks per state/edge, and runs iterative Tarjan SCC decomposition over the `~Q` subgraph reachable from `P /\ ~Q`:
 - Any reachable `~Q` state where no `WF_vars` group is enabled is reported as a fair stuttering counterexample.
 - Any non-trivial SCC where every `WF_vars` group is either disabled at some state in the SCC or taken along some non-stuttering edge inside the SCC is reported as a fair accepting cycle counterexample.
 
@@ -71,4 +71,4 @@ Every `FlatAction` tracks `reads: BTreeSet<usize>` and `writes: BTreeSet<usize>`
 
 `writes(A) ∩ (reads(B) ∪ writes(B)) == ∅` and `writes(B) ∩ (reads(A) ∪ writes(A)) == ∅`
 
-Kestrel computes the static independence ratio at compile time and automatically enables Stubborn-Set POR (with Necessary Enabling Sets) when independence is high (for example, disjoint workers or resource managers), while automatically bypassing POR overhead on tightly coupled specs unless `--force-por` is passed.
+Zorn computes the static independence ratio at compile time and automatically enables Stubborn-Set POR (with Necessary Enabling Sets) when independence is high (for example, disjoint workers or resource managers), while automatically bypassing POR overhead on tightly coupled specs unless `--force-por` is passed.

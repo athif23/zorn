@@ -20,47 +20,63 @@ pub enum TokenKind {
     True,
     False,
     Subset,
+    Domain,
+    Choose,
+    BigUnion,
+    Enabled,
+    Assume,
+    Theorem,
+    Instance,
+    Local,
     // Symbols & Operators
-    DefEq,     // ==
-    Eq,        // =
-    Neq,       // /= or #
-    Lt,        // <
-    Le,        // <=
-    Gt,        // >
-    Ge,        // >=
-    And,       // /\
-    Or,        // \/
-    Not,       // ~
-    Implies,   // =>
-    LeadsTo,   // ~>
-    Arrow,     // ->
-    Box,       // []
-    Exists,    // \E
-    Forall,    // \A
-    InOp,      // \in
-    NotInOp,   // \notin
-    Cap,       // \cap
-    Cup,       // \cup
-    SubsetEq,  // \subseteq
-    Backslash, // \ (set minus)
-    MapsTo,    // |->
-    DotDot,    // ..
-    Dot,       // .
-    Plus,      // +
-    Minus,     // -
-    Prime,     // '
-    Bang,      // !
-    At,        // @
-    Colon,     // :
-    Comma,     // ,
-    LParen,    // (
-    RParen,    // )
-    LBracket,  // [
-    RBracket,  // ]
-    LBrace,    // {
-    RBrace,    // }
-    LAngle,    // <<
-    RAngle,    // >>
+    DefEq,      // ==
+    Eq,         // =
+    Neq,        // /= or #
+    Lt,         // <
+    Le,         // <= or =<
+    Gt,         // >
+    Ge,         // >=
+    And,        // /\
+    Or,         // \/
+    Not,        // ~
+    Implies,    // =>
+    Iff,        // <=>
+    LeadsTo,    // ~>
+    Arrow,      // ->
+    LArrow,     // <-
+    Box,        // []
+    Diamond,    // <>
+    ColonColon, // ::
+    Exists,     // \E
+    Forall,     // \A
+    InOp,       // \in
+    NotInOp,    // \notin
+    Cap,        // \cap
+    Cup,        // \cup
+    SubsetEq,   // \subseteq
+    Backslash,  // \ (set minus)
+    MapsTo,     // |->
+    DotDot,     // ..
+    Dot,        // .
+    Plus,       // +
+    Minus,      // -
+    Star,       // *
+    Percent,    // %
+    Div,        // \div
+    Times,      // \X or \times
+    Prime,      // '
+    Bang,       // !
+    At,         // @
+    Colon,      // :
+    Comma,      // ,
+    LParen,     // (
+    RParen,     // )
+    LBracket,   // [
+    RBracket,   // ]
+    LBrace,     // {
+    RBrace,     // }
+    LAngle,     // <<
+    RAngle,     // >>
     // Literals & Identifiers
     Ident(String),
     Int(u64),
@@ -164,7 +180,8 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 line: start_line,
                 col: start_col,
             });
-            continue;
+            // In standard TLA+, everything after the closing `====` line is prose/comments.
+            break;
         }
 
         // Multi-char operators
@@ -258,6 +275,56 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             });
             continue;
         }
+        if c == '<' && i + 2 < n && chars[i + 1] == '=' && chars[i + 2] == '>' {
+            i += 3;
+            col += 3;
+            tokens.push(Token {
+                kind: TokenKind::Iff,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+        if c == '<' && i + 1 < n && chars[i + 1] == '>' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::Diamond,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+        if c == '<' && i + 1 < n && chars[i + 1] == '-' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::LArrow,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+        if c == '=' && i + 1 < n && chars[i + 1] == '<' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::Le,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+        if c == ':' && i + 1 < n && chars[i + 1] == ':' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::ColonColon,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
         if c == '<' && i + 1 < n && chars[i + 1] == '<' {
             i += 2;
             col += 2;
@@ -325,9 +392,11 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                     "A" => TokenKind::Forall,
                     "in" => TokenKind::InOp,
                     "notin" => TokenKind::NotInOp,
-                    "cap" => TokenKind::Cap,
+                    "cap" | "intersect" => TokenKind::Cap,
                     "cup" | "union" => TokenKind::Cup,
                     "subseteq" => TokenKind::SubsetEq,
+                    "div" => TokenKind::Div,
+                    "times" | "X" => TokenKind::Times,
                     other => {
                         return Err(format!(
                             "Unsupported backslash operator '\\{}' at {}:{}",
@@ -425,6 +494,14 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 "TRUE" => TokenKind::True,
                 "FALSE" => TokenKind::False,
                 "SUBSET" => TokenKind::Subset,
+                "DOMAIN" => TokenKind::Domain,
+                "CHOOSE" => TokenKind::Choose,
+                "UNION" => TokenKind::BigUnion,
+                "ENABLED" => TokenKind::Enabled,
+                "ASSUME" | "ASSUMPTION" | "AXIOM" => TokenKind::Assume,
+                "THEOREM" | "LEMMA" | "PROPOSITION" | "COROLLARY" => TokenKind::Theorem,
+                "INSTANCE" => TokenKind::Instance,
+                "LOCAL" => TokenKind::Local,
                 _ => TokenKind::Ident(ident),
             };
             tokens.push(Token {
@@ -444,6 +521,8 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             '~' => TokenKind::Not,
             '+' => TokenKind::Plus,
             '-' => TokenKind::Minus,
+            '*' => TokenKind::Star,
+            '%' => TokenKind::Percent,
             '\'' => TokenKind::Prime,
             '!' => TokenKind::Bang,
             '@' => TokenKind::At,

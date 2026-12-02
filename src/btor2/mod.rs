@@ -105,6 +105,9 @@ impl<'a> Emitter<'a> {
                     FlatBinOp::Ugte => "ugte",
                     FlatBinOp::Add => "add",
                     FlatBinOp::Sub => "sub",
+                    FlatBinOp::Mul => "mul",
+                    FlatBinOp::Udiv => "udiv",
+                    FlatBinOp::Urem => "urem",
                     FlatBinOp::Shl => "sll",
                 };
                 writeln!(self.buf, "{} {} {} {} {}", id, op_name, sid, a, b).unwrap();

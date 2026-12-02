@@ -21,6 +21,7 @@ pub enum BinOp {
     And,
     Or,
     Implies,
+    Iff,
     LeadsTo,
     Eq,
     Neq,
@@ -30,6 +31,9 @@ pub enum BinOp {
     Ge,
     Add,
     Sub,
+    Mul,
+    Div,
+    Mod,
     In,
     NotIn,
     SetMinus,
@@ -41,6 +45,7 @@ pub enum BinOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnOp {
     Not,
+    Neg,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +79,17 @@ pub enum Expr {
         codomain: Box<Expr>,
     },
     Record(Vec<(String, Expr)>),
+    RecordSet(Vec<(String, Expr)>),
+    Domain(Box<Expr>),
+    Choose {
+        var: String,
+        domain: Box<Expr>,
+        body: Box<Expr>,
+    },
+    BigUnion(Box<Expr>),
+    Enabled(Box<Expr>),
+    AlwaysEventually(Box<Expr>),
+    Eventually(Box<Expr>),
     FieldAccess {
         base: Box<Expr>,
         field: String,
@@ -140,6 +156,10 @@ pub enum Expr {
         subscript: String,
         action: Box<Expr>,
     },
+    StrongFairness {
+        subscript: String,
+        action: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -157,4 +177,5 @@ pub struct ConfigAst {
     pub invariants: Vec<String>,
     pub properties: Vec<String>,
     pub constants: BTreeMap<String, ConstValue>,
+    pub check_deadlock: Option<bool>,
 }

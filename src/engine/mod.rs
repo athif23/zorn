@@ -110,6 +110,9 @@ enum Inst {
     Ugte,
     Add(u64),
     Sub(u64),
+    Mul(u64),
+    Udiv(u64),
+    Urem(u64),
     Shl(u64),
 }
 
@@ -259,6 +262,7 @@ pub struct NativeEngine<'a> {
     inv_prog: ProgSlice,
     action_prop_progs: Vec<(String, ProgSlice)>,
     wf_groups: Vec<Vec<CompiledAction>>,
+    sf_groups: Vec<Vec<CompiledAction>>,
     liveness: Vec<CompiledLiveness>,
     conflicts: Vec<Vec<usize>>,
     guard_nes: Vec<Vec<(ProgSlice, Vec<usize>)>>,
@@ -320,6 +324,17 @@ impl<'a> NativeEngine<'a> {
 
         let wf_groups: Vec<Vec<CompiledAction>> = sys
             .weak_fairness
+            .iter()
+            .map(|g| {
+                g.actions
+                    .iter()
+                    .map(|act| compile_action(act, &mut code))
+                    .collect()
+            })
+            .collect();
+
+        let sf_groups: Vec<Vec<CompiledAction>> = sys
+            .strong_fairness
             .iter()
             .map(|g| {
                 g.actions
@@ -417,6 +432,7 @@ impl<'a> NativeEngine<'a> {
             inv_prog,
             action_prop_progs,
             wf_groups,
+            sf_groups,
             liveness,
             conflicts,
             guard_nes,
@@ -559,6 +575,18 @@ impl<'a> NativeEngine<'a> {
                 Inst::Sub(mask) => {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].wrapping_sub(stack[sp]) & mask;
+                }
+                Inst::Mul(mask) => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].wrapping_mul(stack[sp]) & mask;
+                }
+                Inst::Udiv(mask) => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].checked_div(stack[sp]).unwrap_or(0) & mask;
+                }
+                Inst::Urem(mask) => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].checked_rem(stack[sp]).unwrap_or(0) & mask;
                 }
                 Inst::Shl(mask) => {
                     sp -= 1;
@@ -1248,10 +1276,10 @@ impl<'a> NativeEngine<'a> {
         })
     }
 
-    fn wf_enabled_at<S: StateWords>(&self, wf_idx: usize, state: &S) -> bool {
+    fn group_enabled_at<S: StateWords>(&self, group: &[CompiledAction], state: &S) -> bool {
         let empty_inputs: [u64; 0] = [];
         let s_slice = state.as_slice();
-        for act in &self.wf_groups[wf_idx] {
+        for act in group {
             if self.is_compiled_action_enabled(act, s_slice, &empty_inputs) {
                 let next = self.apply_compiled_action(state, act, &empty_inputs);
                 if next.as_slice() != s_slice {
@@ -1262,14 +1290,14 @@ impl<'a> NativeEngine<'a> {
         false
     }
 
-    fn wf_taken_by_edge<S: StateWords>(&self, wf_idx: usize, u: &S, v: &S) -> bool {
+    fn group_taken_by_edge<S: StateWords>(&self, group: &[CompiledAction], u: &S, v: &S) -> bool {
         let u_slice = u.as_slice();
         let v_slice = v.as_slice();
         if u_slice == v_slice {
             return false;
         }
         let empty_inputs: [u64; 0] = [];
-        for act in &self.wf_groups[wf_idx] {
+        for act in group {
             if self.is_compiled_action_enabled(act, u_slice, &empty_inputs) {
                 let next = self.apply_compiled_action(u, act, &empty_inputs);
                 if next.as_slice() == v_slice {
@@ -1278,6 +1306,22 @@ impl<'a> NativeEngine<'a> {
             }
         }
         false
+    }
+
+    fn wf_enabled_at<S: StateWords>(&self, wf_idx: usize, state: &S) -> bool {
+        self.group_enabled_at(&self.wf_groups[wf_idx], state)
+    }
+
+    fn wf_taken_by_edge<S: StateWords>(&self, wf_idx: usize, u: &S, v: &S) -> bool {
+        self.group_taken_by_edge(&self.wf_groups[wf_idx], u, v)
+    }
+
+    fn sf_enabled_at<S: StateWords>(&self, sf_idx: usize, state: &S) -> bool {
+        self.group_enabled_at(&self.sf_groups[sf_idx], state)
+    }
+
+    fn sf_taken_by_edge<S: StateWords>(&self, sf_idx: usize, u: &S, v: &S) -> bool {
+        self.group_taken_by_edge(&self.sf_groups[sf_idx], u, v)
     }
 
     /// Exact Tarjan SCC + Weak Fairness (`WF_vars`) verification for every `P ~> Q` obligation.
@@ -1327,12 +1371,13 @@ impl<'a> NativeEngine<'a> {
                     continue;
                 }
 
-                // 2. Check for fair stuttering state `s` in `bad_nodes` (no `WF_k` enabled at `s`).
+                // 2. Check for fair stuttering state `s` in `bad_nodes` (no `WF_k` or `SF_k` enabled at `s`).
                 for &u in &bad_nodes {
                     let st = &all_states[u as usize];
-                    let any_wf_enabled =
-                        (0..self.wf_groups.len()).any(|k| self.wf_enabled_at(k, st));
-                    if !any_wf_enabled {
+                    let any_fair_enabled = (0..self.wf_groups.len())
+                        .any(|k| self.wf_enabled_at(k, st))
+                        || (0..self.sf_groups.len()).any(|k| self.sf_enabled_at(k, st));
+                    if !any_fair_enabled {
                         let trace = self.reconstruct_liveness_stutter(u, all_states, parents);
                         return Some((lp.name.clone(), trace));
                     }
@@ -1401,47 +1446,15 @@ impl<'a> NativeEngine<'a> {
                                 }
                                 // Only multi-state SCCs matter here (single-state stuttering was already checked above).
                                 if scc.len() >= 2 {
-                                    let scc_set: FxHashSet<u32> = scc.iter().copied().collect();
-                                    let mut all_wf_satisfied = true;
-                                    for wf_idx in 0..self.wf_groups.len() {
-                                        // WF_k is satisfied on SCC iff some state disables WF_k
-                                        // OR some internal non-stuttering edge takes WF_k.
-                                        let mut sat = false;
-                                        for &u in &scc {
-                                            if !self.wf_enabled_at(wf_idx, &all_states[u as usize])
-                                            {
-                                                sat = true;
-                                                break;
-                                            }
-                                        }
-                                        if !sat {
-                                            'edge_scan: for &u in &scc {
-                                                let s = adj_offsets[u as usize] as usize;
-                                                let e = adj_offsets[u as usize + 1] as usize;
-                                                for &v_nb in &adj_targets[s..e] {
-                                                    if v_nb != u
-                                                        && scc_set.contains(&v_nb)
-                                                        && self.wf_taken_by_edge(
-                                                            wf_idx,
-                                                            &all_states[u as usize],
-                                                            &all_states[v_nb as usize],
-                                                        )
-                                                    {
-                                                        sat = true;
-                                                        break 'edge_scan;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if !sat {
-                                            all_wf_satisfied = false;
-                                            break;
-                                        }
-                                    }
-                                    if all_wf_satisfied {
+                                    if let Some((fair_scc, fair_set)) = self.find_fair_scc_fixpoint(
+                                        scc,
+                                        all_states,
+                                        adj_offsets,
+                                        adj_targets,
+                                    ) {
                                         let trace = self.reconstruct_liveness_lasso(
-                                            &scc,
-                                            &scc_set,
+                                            &fair_scc,
+                                            &fair_set,
                                             all_states,
                                             adj_offsets,
                                             adj_targets,
@@ -2181,6 +2194,175 @@ impl<'a> NativeEngine<'a> {
         fallback
     }
 
+    /// Emerson-Lei / Tarjan fixpoint for combined Weak Fairness (`WF_vars`) + Strong Fairness (`SF_vars`):
+    /// returns `Some((scc, scc_set))` iff a non-trivial sub-SCC satisfies every WF and SF group.
+    fn find_fair_scc_fixpoint<S: StateWords>(
+        &self,
+        initial_scc: Vec<u32>,
+        all_states: &[S],
+        adj_offsets: &[u32],
+        adj_targets: &[u32],
+    ) -> Option<(Vec<u32>, FxHashSet<u32>)> {
+        let mut worklist: Vec<Vec<u32>> = vec![initial_scc];
+        while let Some(scc) = worklist.pop() {
+            if scc.len() < 2 {
+                continue;
+            }
+            let scc_set: FxHashSet<u32> = scc.iter().copied().collect();
+
+            // 1. Check all WF_k: satisfied iff some state disables WF_k OR some internal edge takes WF_k.
+            let mut all_wf_ok = true;
+            for wf_idx in 0..self.wf_groups.len() {
+                let mut sat = scc
+                    .iter()
+                    .any(|&u| !self.wf_enabled_at(wf_idx, &all_states[u as usize]));
+                if !sat {
+                    'wf_scan: for &u in &scc {
+                        let s = adj_offsets[u as usize] as usize;
+                        let e = adj_offsets[u as usize + 1] as usize;
+                        for &v_nb in &adj_targets[s..e] {
+                            if v_nb != u
+                                && scc_set.contains(&v_nb)
+                                && self.wf_taken_by_edge(
+                                    wf_idx,
+                                    &all_states[u as usize],
+                                    &all_states[v_nb as usize],
+                                )
+                            {
+                                sat = true;
+                                break 'wf_scan;
+                            }
+                        }
+                    }
+                }
+                if !sat {
+                    all_wf_ok = false;
+                    break;
+                }
+            }
+            if !all_wf_ok {
+                continue;
+            }
+
+            // 2. Check all SF_k: satisfied iff NO state enables SF_k OR some internal edge takes SF_k.
+            // If an SF_k is enabled at some state in `scc` and never taken inside `scc`,
+            // prune all states where SF_k is enabled and decompose the surviving subgraph into sub-SCCs.
+            let mut bad_sf: Option<usize> = None;
+            for sf_idx in 0..self.sf_groups.len() {
+                let any_enabled = scc
+                    .iter()
+                    .any(|&u| self.sf_enabled_at(sf_idx, &all_states[u as usize]));
+                if !any_enabled {
+                    continue;
+                }
+                let mut taken = false;
+                'sf_scan: for &u in &scc {
+                    let s = adj_offsets[u as usize] as usize;
+                    let e = adj_offsets[u as usize + 1] as usize;
+                    for &v_nb in &adj_targets[s..e] {
+                        if v_nb != u
+                            && scc_set.contains(&v_nb)
+                            && self.sf_taken_by_edge(
+                                sf_idx,
+                                &all_states[u as usize],
+                                &all_states[v_nb as usize],
+                            )
+                        {
+                            taken = true;
+                            break 'sf_scan;
+                        }
+                    }
+                }
+                if !taken {
+                    bad_sf = Some(sf_idx);
+                    break;
+                }
+            }
+
+            let Some(sf_idx) = bad_sf else {
+                return Some((scc, scc_set));
+            };
+
+            let remaining: Vec<u32> = scc
+                .into_iter()
+                .filter(|&u| !self.sf_enabled_at(sf_idx, &all_states[u as usize]))
+                .collect();
+            if remaining.len() < 2 {
+                continue;
+            }
+            let rem_set: FxHashSet<u32> = remaining.iter().copied().collect();
+            let mut idx_map: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher::default());
+            let mut low_map: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher::default());
+            let mut on_st: FxHashSet<u32> = FxHashSet::with_hasher(FxBuildHasher::default());
+            let mut t_stack: Vec<u32> = Vec::new();
+            let mut c_stack: Vec<(u32, usize)> = Vec::new();
+            let mut next_i: u32 = 0;
+
+            for &root in &remaining {
+                if idx_map.contains_key(&root) {
+                    continue;
+                }
+                idx_map.insert(root, next_i);
+                low_map.insert(root, next_i);
+                next_i += 1;
+                t_stack.push(root);
+                on_st.insert(root);
+                c_stack.push((root, adj_offsets[root as usize] as usize));
+
+                while let Some((v, cursor)) = c_stack.last_mut() {
+                    let v_u = *v;
+                    let edge_end = adj_offsets[v_u as usize + 1] as usize;
+                    if *cursor < edge_end {
+                        let w = adj_targets[*cursor];
+                        *cursor += 1;
+                        if !rem_set.contains(&w) {
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) = idx_map.entry(w) {
+                            e.insert(next_i);
+                            low_map.insert(w, next_i);
+                            next_i += 1;
+                            t_stack.push(w);
+                            on_st.insert(w);
+                            c_stack.push((w, adj_offsets[w as usize] as usize));
+                        } else if on_st.contains(&w) {
+                            let wi = idx_map[&w];
+                            let vl = low_map.get_mut(&v_u).unwrap();
+                            if wi < *vl {
+                                *vl = wi;
+                            }
+                        }
+                    } else {
+                        let finished = v_u;
+                        c_stack.pop();
+                        if let Some((parent_v, _)) = c_stack.last() {
+                            let fl = low_map[&finished];
+                            let pl = low_map.get_mut(parent_v).unwrap();
+                            if fl < *pl {
+                                *pl = fl;
+                            }
+                        }
+                        if low_map[&finished] == idx_map[&finished] {
+                            let mut sub = Vec::new();
+                            loop {
+                                let w = t_stack.pop().unwrap();
+                                on_st.remove(&w);
+                                sub.push(w);
+                                if w == finished {
+                                    break;
+                                }
+                            }
+                            if sub.len() >= 2 {
+                                worklist.push(sub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn find_transition_action_name<S: StateWords>(&self, from: &S, to: &S) -> String {
         let empty_inputs: [u64; 0] = [];
         let from_slice = from.as_slice();
@@ -2335,6 +2517,36 @@ impl<'a> NativeEngine<'a> {
             {
                 cycle_nodes.push(nb);
                 cur = nb;
+            }
+        }
+
+        // Also visit a witness edge for every SF_k that is enabled somewhere in the SCC.
+        for sf_idx in 0..self.sf_groups.len() {
+            let any_enabled = scc
+                .iter()
+                .any(|&u| self.sf_enabled_at(sf_idx, &all_states[u as usize]));
+            if !any_enabled {
+                continue;
+            }
+            'find_sf_edge: for &u in scc {
+                let s = adj_offsets[u as usize] as usize;
+                let e = adj_offsets[u as usize + 1] as usize;
+                for &v in &adj_targets[s..e] {
+                    if v != u
+                        && scc_set.contains(&v)
+                        && self.sf_taken_by_edge(
+                            sf_idx,
+                            &all_states[u as usize],
+                            &all_states[v as usize],
+                        )
+                    {
+                        let leg = shortest_in_scc(cur, u);
+                        cycle_nodes.extend(leg);
+                        cycle_nodes.push(v);
+                        cur = v;
+                        break 'find_sf_edge;
+                    }
+                }
             }
         }
 
@@ -2690,6 +2902,9 @@ fn compile_expr_rel(expr: &FlatExpr, code: &mut Vec<Inst>, base: usize) {
                     FlatBinOp::Ugte => Inst::Ugte,
                     FlatBinOp::Add => Inst::Add(mask),
                     FlatBinOp::Sub => Inst::Sub(mask),
+                    FlatBinOp::Mul => Inst::Mul(mask),
+                    FlatBinOp::Udiv => Inst::Udiv(mask),
+                    FlatBinOp::Urem => Inst::Urem(mask),
                     FlatBinOp::Shl => Inst::Shl(mask),
                     FlatBinOp::And | FlatBinOp::Or | FlatBinOp::Implies => unreachable!(),
                 };
@@ -2820,6 +3035,18 @@ fn eval_temp_prog(
             Inst::Sub(m) => {
                 sp -= 1;
                 stack[sp - 1] = stack[sp - 1].wrapping_sub(stack[sp]) & m;
+            }
+            Inst::Mul(m) => {
+                sp -= 1;
+                stack[sp - 1] = stack[sp - 1].wrapping_mul(stack[sp]) & m;
+            }
+            Inst::Udiv(m) => {
+                sp -= 1;
+                stack[sp - 1] = stack[sp - 1].checked_div(stack[sp]).unwrap_or(0) & m;
+            }
+            Inst::Urem(m) => {
+                sp -= 1;
+                stack[sp - 1] = stack[sp - 1].checked_rem(stack[sp]).unwrap_or(0) & m;
             }
             Inst::Shl(m) => {
                 sp -= 1;

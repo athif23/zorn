@@ -87,6 +87,9 @@ pub enum FlatBinOp {
     Ugte,
     Add,
     Sub,
+    Mul,
+    Udiv,
+    Urem,
     Shl,
 }
 
@@ -181,10 +184,14 @@ pub struct FlatSystem {
     pub action_properties: Vec<(String, FlatExpr)>,
     /// Weak fairness constraints `WF_vars(A)` extracted from `Spec`.
     pub weak_fairness: Vec<FairnessGroup>,
-    /// Leads-to liveness properties `P ~> Q` to verify via Tarjan SCC.
+    /// Strong fairness constraints `SF_vars(A)` extracted from `Spec`.
+    pub strong_fairness: Vec<FairnessGroup>,
+    /// Leads-to / always-eventually liveness properties (`P ~> Q`, `[]<>Q`).
     pub liveness_properties: Vec<LivenessProperty>,
     /// Temporal properties that could not yet be lowered.
     pub skipped_properties: Vec<String>,
+    /// Optional `CHECK_DEADLOCK TRUE|FALSE` directive from `.cfg`.
+    pub check_deadlock: Option<bool>,
 }
 
 #[derive(Debug, Clone)]

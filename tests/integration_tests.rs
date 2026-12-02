@@ -663,3 +663,232 @@ INVARIANTS SmallX
         ),
     }
 }
+
+#[test]
+fn test_tlaplus_examples_diehard_and_missionaries() {
+    // 1. DieHard: optimal 6-step (7-state) solution ending at big = 4
+    let (dh_flat, _) = compile_files(
+        Path::new("benchmarks/specs/DieHard.tla"),
+        Path::new("benchmarks/specs/DieHard.cfg"),
+        LowerOptions { int_width: 8 },
+    )
+    .expect("DieHard should compile");
+    let dh_engine = NativeEngine::new(&dh_flat);
+    match dh_engine.check(&NativeOptions::default()) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(
+                trace.len(),
+                7,
+                "DieHard optimal solution has 7 states (6 steps)"
+            );
+            let final_big = trace
+                .last()
+                .unwrap()
+                .1
+                .iter()
+                .find(|(k, _)| k == "big")
+                .unwrap();
+            assert_eq!(final_big.1, "4");
+        }
+        other => panic!("Expected DieHard solution trace, got {:?}", other),
+    }
+
+    // 2. MissionariesAndCannibals: optimal 11-step (12-state) solution
+    let (mc_flat, _) = compile_files(
+        Path::new("benchmarks/specs/MissionariesAndCannibals.tla"),
+        Path::new("benchmarks/specs/MissionariesAndCannibals.cfg"),
+        LowerOptions { int_width: 8 },
+    )
+    .expect("MissionariesAndCannibals should compile");
+    let mc_engine = NativeEngine::new(&mc_flat);
+    match mc_engine.check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(
+                trace.len(),
+                12,
+                "MissionariesAndCannibals optimal solution has 12 states (11 steps)"
+            );
+            let final_east = trace
+                .last()
+                .unwrap()
+                .1
+                .iter()
+                .find(|(k, _)| k == "who_is_on_bank[E]")
+                .unwrap();
+            assert_eq!(final_east.1, "{}");
+        }
+        other => panic!(
+            "Expected MissionariesAndCannibals solution trace, got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_tlaplus_examples_peterson_ewd840_dining() {
+    // 1. Peterson: exact 42 states / 76 transitions
+    let (pet_flat, _) = compile_files(
+        Path::new("benchmarks/specs/Peterson.tla"),
+        Path::new("benchmarks/specs/Peterson_NoRef.cfg"),
+        LowerOptions { int_width: 8 },
+    )
+    .expect("Peterson should compile");
+    match NativeEngine::new(&pet_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 42),
+        other => panic!("Expected Peterson ExhaustiveSafe(42), got {:?}", other),
+    }
+
+    // 2. EWD840 N=3: exact 302 states with WF_vars(System) liveness
+    let (ewd_flat, _) = compile_files(
+        Path::new("benchmarks/specs/EWD840.tla"),
+        Path::new("benchmarks/specs/EWD840.cfg"),
+        LowerOptions { int_width: 8 },
+    )
+    .expect("EWD840 should compile");
+    assert_eq!(ewd_flat.check_deadlock, Some(false));
+    match NativeEngine::new(&ewd_flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => {
+            assert_eq!(s.states_explored, 302);
+            assert_eq!(s.liveness_checked, 1);
+        }
+        other => panic!("Expected EWD840 ExhaustiveSafe(302), got {:?}", other),
+    }
+
+    // 3. DiningPhilosophers N=5: exact 58 states with 5 SF_vars + NoLivelock + NoStarvation
+    let (dp_flat, _) = compile_files(
+        Path::new("benchmarks/specs/DiningPhilosophers.tla"),
+        Path::new("benchmarks/specs/DiningPhilosophers.cfg"),
+        LowerOptions { int_width: 8 },
+    )
+    .expect("DiningPhilosophers should compile");
+    assert_eq!(dp_flat.strong_fairness.len(), 5);
+    match NativeEngine::new(&dp_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => {
+            assert_eq!(s.states_explored, 58);
+            assert_eq!(s.liveness_checked, 2);
+        }
+        other => panic!(
+            "Expected DiningPhilosophers ExhaustiveSafe(58), got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_strong_fairness_vs_weak_fairness_soundness() {
+    // `Grab` is only enabled when `gate = "open"`. Because `gate` oscillates open <-> closed:
+    // - Under WF_vars(Grab), the cycle open <-> closed is FAIR (Grab is disabled at closed), so []<>(done) FAILS.
+    // - Under SF_vars(Grab), Grab is infinitely often enabled on open <-> closed, so it MUST fire and []<>(done) HOLDS.
+    let base = r#"
+VARIABLES gate, done
+vars == <<gate, done>>
+Init == gate = "open" /\ done = FALSE
+Toggle ==
+    /\ ~done
+    /\ gate' = IF gate = "open" THEN "closed" ELSE "open"
+    /\ UNCHANGED done
+Grab ==
+    /\ ~done
+    /\ gate = "open"
+    /\ done' = TRUE
+    /\ UNCHANGED gate
+Next == Toggle \/ Grab \/ UNCHANGED vars
+TypeOK == gate \in {"open", "closed"} /\ done \in BOOLEAN
+EventuallyDone == []<>(done)
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANTS TypeOK\nPROPERTIES EventuallyDone\n";
+
+    // Weak fairness alone must FAIL with a fair cycle lasso.
+    let wf_tla = format!(
+        "---- MODULE WfFail ----\n{}\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Toggle) /\\ WF_vars(Grab)\n====\n",
+        base
+    );
+    let wf_flat = compile_inline(&wf_tla, cfg, 8);
+    match NativeEngine::new(&wf_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property, ..
+        } => assert!(violated_property.contains("LIVENESS")),
+        other => panic!(
+            "WF_vars(Grab) should allow starvation on intermittent gate, got {:?}",
+            other
+        ),
+    }
+
+    // Strong fairness must PASS.
+    let sf_tla = format!(
+        "---- MODULE SfPass ----\n{}\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Toggle) /\\ SF_vars(Grab)\n====\n",
+        base
+    );
+    let sf_flat = compile_inline(&sf_tla, cfg, 8);
+    assert_eq!(sf_flat.strong_fairness.len(), 1);
+    match NativeEngine::new(&sf_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.liveness_checked, 1),
+        other => panic!(
+            "SF_vars(Grab) should guarantee EventuallyDone, got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_choose_domain_union_and_arithmetic() {
+    let tla = r#"
+---- MODULE OpsCheck ----
+EXTENDS Naturals
+Nodes == {"n1", "n2", "n3"}
+VARIABLES m, picked, val
+vars == <<m, picked, val>>
+Init ==
+    /\ m = [n \in Nodes |-> IF n = "n2" THEN 6 ELSE 2]
+    /\ picked = "n1"
+    /\ val = 0
+Step ==
+    /\ picked' = CHOOSE n \in DOMAIN m : m[n] = 6
+    /\ val' = (m[picked'] * 3) \div 2 % 10
+    /\ UNCHANGED m
+Next == Step \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+Inv ==
+    /\ (val = 9 <=> picked = "n2")
+    /\ UNION {{ "n1" }, { "n2" }} = {"n1", "n2"}
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANTS Inv\n";
+    let flat = compile_inline(tla, cfg, 8);
+    match NativeEngine::new(&flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 2),
+        other => panic!("Expected OpsCheck ExhaustiveSafe(2), got {:?}", other),
+    }
+}

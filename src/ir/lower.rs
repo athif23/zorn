@@ -116,7 +116,14 @@ enum EnvVal {
     PrimedVarRef(String),
     LocalOp(OpDef),
     Expr(Expr),
-    BitSetMask { mask: u64, universe: Vec<String> },
+    BitSetMask {
+        mask: u64,
+        universe: Vec<String>,
+    },
+    FlatVal {
+        expr: FlatExpr,
+        set_ty: Option<ScalarType>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -184,17 +191,10 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     Expr::Range { lo, hi } => {
-                        let eval_const = |e: &Expr| -> Option<u64> {
-                            match e {
-                                Expr::Int(v) => Some(*v),
-                                Expr::Ident(c) => match config.constants.get(c) {
-                                    Some(ConstValue::Int(v)) => Some(*v),
-                                    _ => None,
-                                },
-                                _ => None,
-                            }
-                        };
-                        if let (Some(l), Some(h)) = (eval_const(lo), eval_const(hi)) {
+                        if let (Some(l), Some(h)) = (
+                            eval_const_u64(lo, &config.constants),
+                            eval_const_u64(hi, &config.constants),
+                        ) {
                             if h >= l && (h - l) <= 32 {
                                 let names: Vec<String> = (l..=h).map(|x| x.to_string()).collect();
                                 if default_universe.is_empty() {
@@ -227,10 +227,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn resolve_spec(&self) -> Result<(String, String, Vec<Expr>), String> {
+    fn resolve_spec(&self) -> Result<(String, String, Vec<Expr>, Vec<Expr>), String> {
         let mut wf_exprs = Vec::new();
+        let mut sf_exprs = Vec::new();
         if !self.config.init.is_empty() && !self.config.next.is_empty() {
-            return Ok((self.config.init.clone(), self.config.next.clone(), wf_exprs));
+            return Ok((
+                self.config.init.clone(),
+                self.config.next.clone(),
+                wf_exprs,
+                sf_exprs,
+            ));
         }
         let spec_name = self
             .config
@@ -245,21 +251,36 @@ impl<'a> Lowerer<'a> {
         flatten_conjuncts(&spec_def.body, &mut parts);
         let mut init_name = self.config.init.clone();
         let mut next_name = self.config.next.clone();
-        for p in parts {
+        let mut idx = 0;
+        while idx < parts.len() {
+            let p = parts[idx];
+            idx += 1;
             match p {
                 Expr::Ident(name) if init_name.is_empty() => {
                     init_name = name.clone();
+                }
+                Expr::Ident(name) => {
+                    if let Some(def) = self.defs.get(name) {
+                        if def.params.is_empty()
+                            && (contains_weak_fairness(&def.body)
+                                || contains_strong_fairness(&def.body))
+                        {
+                            flatten_conjuncts(&def.body, &mut parts);
+                        }
+                    }
                 }
                 Expr::AlwaysAction { body, .. } if next_name.is_empty() => {
                     if let Expr::Ident(name) = body.as_ref() {
                         next_name = name.clone();
                     }
                 }
-                Expr::WeakFairness { .. } => {
-                    wf_exprs.push(p.clone());
-                }
+                Expr::WeakFairness { .. } => wf_exprs.push(p.clone()),
+                Expr::StrongFairness { .. } => sf_exprs.push(p.clone()),
                 Expr::Forall { body, .. } if contains_weak_fairness(body) => {
                     wf_exprs.push(p.clone());
+                }
+                Expr::Forall { body, .. } if contains_strong_fairness(body) => {
+                    sf_exprs.push(p.clone());
                 }
                 _ => {}
             }
@@ -270,11 +291,11 @@ impl<'a> Lowerer<'a> {
                 spec_name
             ));
         }
-        Ok((init_name, next_name, wf_exprs))
+        Ok((init_name, next_name, wf_exprs, sf_exprs))
     }
 
     fn run(mut self) -> Result<FlatSystem, String> {
-        let (init_name, next_name, wf_exprs) = self.resolve_spec()?;
+        let (init_name, next_name, wf_exprs, sf_exprs) = self.resolve_spec()?;
 
         // 1. Lower Init to discover variable layouts, types, and initial values.
         let init_def = self
@@ -330,10 +351,10 @@ impl<'a> Lowerer<'a> {
         let mut liveness_properties = Vec::new();
         let mut skipped_properties = Vec::new();
         for prop_name in &self.config.properties {
-            let prop_def = self
-                .defs
-                .get(prop_name)
-                .ok_or_else(|| format!("PROPERTY '{}' not found", prop_name))?;
+            let Some(prop_def) = self.defs.get(prop_name) else {
+                skipped_properties.push(prop_name.clone());
+                continue;
+            };
             if let Expr::AlwaysAction { body, .. } = &prop_def.body {
                 let lowered = self.lower_value_expr(body, &BTreeMap::new(), None, true)?;
                 action_properties.push((prop_name.clone(), lowered));
@@ -347,11 +368,25 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // 5. Lower Weak Fairness constraints (`WF_vars(A)`) only when liveness properties exist.
+        // 5. Lower Weak & Strong Fairness constraints (`WF_vars`, `SF_vars`) when liveness properties exist.
         let mut weak_fairness = Vec::new();
+        let mut strong_fairness = Vec::new();
         if !liveness_properties.is_empty() {
             for wf in &wf_exprs {
-                self.lower_wf_expr(wf, &BTreeMap::new(), &mut weak_fairness)?;
+                self.lower_fairness_expr(
+                    wf,
+                    &BTreeMap::new(),
+                    &mut weak_fairness,
+                    &mut strong_fairness,
+                )?;
+            }
+            for sf in &sf_exprs {
+                self.lower_fairness_expr(
+                    sf,
+                    &BTreeMap::new(),
+                    &mut weak_fairness,
+                    &mut strong_fairness,
+                )?;
             }
         }
 
@@ -363,8 +398,10 @@ impl<'a> Lowerer<'a> {
             invariant: inv_expr,
             action_properties,
             weak_fairness,
+            strong_fairness,
             liveness_properties,
             skipped_properties,
+            check_deadlock: self.config.check_deadlock,
         })
     }
 
@@ -389,6 +426,11 @@ impl<'a> Lowerer<'a> {
         out: &mut Vec<(FlatExpr, FlatExpr)>,
     ) -> Result<(), String> {
         match expr {
+            Expr::AlwaysEventually(q_expr) => {
+                let q = self.lower_value_expr(q_expr, env, None, false)?;
+                out.push((FlatExpr::BoolConst(true), q));
+                Ok(())
+            }
             Expr::Binary {
                 op: BinOp::LeadsTo,
                 lhs,
@@ -427,11 +469,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_wf_expr(
+    fn lower_fairness_expr(
         &mut self,
         expr: &Expr,
         env: &BTreeMap<String, EnvVal>,
-        out: &mut Vec<FairnessGroup>,
+        wf_out: &mut Vec<FairnessGroup>,
+        sf_out: &mut Vec<FairnessGroup>,
     ) -> Result<(), String> {
         match expr {
             Expr::WeakFairness { action, .. } => {
@@ -443,24 +486,40 @@ impl<'a> Lowerer<'a> {
                 }];
                 let partials = self.lower_action_expr(action, env, seed)?;
                 let actions = finalize_partials(partials);
-                out.push(FairnessGroup {
+                wf_out.push(FairnessGroup {
+                    name: label,
+                    actions,
+                });
+                Ok(())
+            }
+            Expr::StrongFairness { action, .. } => {
+                let label = format!("SF({})", short_expr_name(action));
+                let seed = vec![PartialAction {
+                    label: label.clone(),
+                    guard: FlatExpr::BoolConst(true),
+                    updates: BTreeMap::new(),
+                }];
+                let partials = self.lower_action_expr(action, env, seed)?;
+                let actions = finalize_partials(partials);
+                sf_out.push(FairnessGroup {
                     name: label,
                     actions,
                 });
                 Ok(())
             }
             Expr::Forall { var, domain, body } => {
-                if let Expr::Ident(dname) = domain.as_ref() {
-                    if let Some(elems) = self.finite_sets.get(dname).cloned() {
-                        for elem in elems {
-                            let mut child_env = env.clone();
-                            child_env.insert(var.clone(), EnvVal::ModelElem(elem));
-                            self.lower_wf_expr(body, &child_env, out)?;
-                        }
-                        return Ok(());
+                if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
+                    for elem in elems {
+                        let mut child_env = env.clone();
+                        child_env.insert(var.clone(), EnvVal::ModelElem(elem));
+                        self.lower_fairness_expr(body, &child_env, wf_out, sf_out)?;
                     }
+                    return Ok(());
                 }
-                Err(format!("Unsupported domain {:?} in quantified WF", domain))
+                Err(format!(
+                    "Unsupported domain {:?} in quantified fairness",
+                    domain
+                ))
             }
             _ => Ok(()),
         }
@@ -504,7 +563,8 @@ impl<'a> Lowerer<'a> {
             other => return Err(format!("Unsupported Init conjunct: {:?}", other)),
         };
 
-        let layout = self.allocate_layout(&var_name, &var_name, &var_name, rhs)?;
+        let layout =
+            self.allocate_layout(&var_name, &var_name, &var_name, rhs, &BTreeMap::new())?;
         self.layouts.insert(var_name, layout);
         Ok(())
     }
@@ -515,6 +575,7 @@ impl<'a> Lowerer<'a> {
         display_prefix: &str,
         btor_prefix: &str,
         expr: &Expr,
+        env: &BTreeMap<String, EnvVal>,
     ) -> Result<VarLayout, String> {
         let resolved = match expr {
             Expr::Ident(name) => self
@@ -527,22 +588,62 @@ impl<'a> Lowerer<'a> {
         };
 
         match resolved {
-            Expr::FuncConstruct { domain, body, .. } => {
-                let domain_name = match domain.as_ref() {
-                    Expr::Ident(c) => c.clone(),
-                    other => {
+            Expr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let c = self.lower_value_expr(cond, env, None, false)?;
+                let chosen = match c {
+                    FlatExpr::BoolConst(true) => then_br.as_ref(),
+                    FlatExpr::BoolConst(false) => else_br.as_ref(),
+                    _ => {
                         return Err(format!(
-                            "Unsupported function domain {:?} in Init for '{}'",
-                            other, display_prefix
+                            "Non-constant IF condition in Init for '{}'",
+                            display_prefix
                         ))
                     }
                 };
-                let elems = self.get_finite_set(&domain_name)?.to_vec();
+                // Propagate universe from both branches when one branch is `{}` and the other is a finite set.
+                let other_br = if std::ptr::eq(chosen, then_br.as_ref()) {
+                    else_br.as_ref()
+                } else {
+                    then_br.as_ref()
+                };
+                if matches!(chosen, Expr::SetEnum(v) if v.is_empty()) {
+                    if let Some(univ) = self.try_expand_static_set_with_env(other_br, env) {
+                        let ty = ScalarType::BitSet(univ);
+                        let width = ty.bit_width();
+                        let id = self.vars.len();
+                        self.vars.push(FlatVar {
+                            id,
+                            display_name: display_prefix.to_string(),
+                            btor_symbol: btor_prefix.to_string(),
+                            ty,
+                            init: FlatExpr::BitVecConst { value: 0, width },
+                            init_choices: Vec::new(),
+                        });
+                        return Ok(VarLayout::Scalar(id));
+                    }
+                }
+                self.allocate_layout(var_key, display_prefix, btor_prefix, chosen, env)
+            }
+            Expr::FuncConstruct { var, domain, body } => {
+                let elems = self
+                    .try_expand_static_set_with_env(domain, env)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unsupported function domain {:?} in Init for '{}'",
+                            domain, display_prefix
+                        )
+                    })?;
                 let mut slots = BTreeMap::new();
                 for elem in &elems {
                     let disp = format!("{}[{}]", display_prefix, elem);
                     let btor = format!("{}__{}", btor_prefix, sanitize_btor(elem));
-                    let sub = self.allocate_layout(var_key, &disp, &btor, body)?;
+                    let mut child_env = env.clone();
+                    child_env.insert(var.clone(), EnvVal::ModelElem(elem.clone()));
+                    let sub = self.allocate_layout(var_key, &disp, &btor, body, &child_env)?;
                     slots.insert(elem.clone(), sub);
                 }
                 Ok(VarLayout::Map {
@@ -555,7 +656,7 @@ impl<'a> Lowerer<'a> {
                 for (fname, fexpr) in fields {
                     let disp = format!("{}.{}", display_prefix, fname);
                     let btor = format!("{}__{}", btor_prefix, fname);
-                    let sub = self.allocate_layout(fname, &disp, &btor, fexpr)?;
+                    let sub = self.allocate_layout(fname, &disp, &btor, fexpr, env)?;
                     field_slots.insert(fname.clone(), sub);
                 }
                 Ok(VarLayout::Record(field_slots))
@@ -810,6 +911,17 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok((ty, choices))
             }
+            Expr::Range { lo, hi } => {
+                let l = eval_const_u64(lo, &self.config.constants)
+                    .ok_or_else(|| format!("Unsupported Init range lo: {:?}", lo))?;
+                let h = eval_const_u64(hi, &self.config.constants)
+                    .ok_or_else(|| format!("Unsupported Init range hi: {:?}", hi))?;
+                let w = self.opts.int_width;
+                let choices: Vec<FlatExpr> = (l..=h)
+                    .map(|v| FlatExpr::BitVecConst { value: v, width: w })
+                    .collect();
+                Ok((ScalarType::UInt(w), choices))
+            }
             other => Err(format!("Unsupported Init value set: {:?}", other)),
         }
     }
@@ -853,7 +965,27 @@ impl<'a> Lowerer<'a> {
                 let width = ty.bit_width();
                 Ok((ty, FlatExpr::BitVecConst { value: 0, width }))
             }
-            other => Err(format!("Unsupported initial value: {:?}", other)),
+            other => {
+                if let Some(elems) = self.try_expand_static_set(other) {
+                    if !elems.is_empty() && elems.len() <= 64 {
+                        let ty = ScalarType::BitSet(elems.clone());
+                        let width = ty.bit_width();
+                        let full_mask = if elems.len() >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << elems.len()) - 1
+                        };
+                        return Ok((
+                            ty,
+                            FlatExpr::BitVecConst {
+                                value: full_mask,
+                                width,
+                            },
+                        ));
+                    }
+                }
+                Err(format!("Unsupported initial value: {:?}", other))
+            }
         }
     }
 
@@ -878,6 +1010,9 @@ impl<'a> Lowerer<'a> {
             Expr::Ident(name) => {
                 if let Some(EnvVal::BitSetMask { universe, .. }) = env.get(name) {
                     return Some(ScalarType::BitSet(universe.clone()));
+                }
+                if let Some(EnvVal::FlatVal { set_ty, .. }) = env.get(name) {
+                    return set_ty.clone();
                 }
                 if let Some(EnvVal::LocalOp(d)) = env.get(name) {
                     return self.infer_set_expr_type(&d.body, env);
@@ -911,13 +1046,28 @@ impl<'a> Lowerer<'a> {
                 let _ = base;
                 self.inferred_set_types.get(field).cloned()
             }
+            Expr::FuncApp { .. } => {
+                if let Some(VarLayout::Scalar(id)) = self.resolve_static_layout(expr, env) {
+                    return Some(self.vars[id].ty.clone());
+                }
+                None
+            }
+            Expr::Range { .. } => self
+                .try_expand_static_set_with_env(expr, env)
+                .map(ScalarType::BitSet),
             Expr::Binary {
                 op: BinOp::SetCup | BinOp::SetCap | BinOp::SetMinus,
                 lhs,
                 rhs,
-            } => self
-                .infer_set_expr_type(lhs, env)
-                .or_else(|| self.infer_set_expr_type(rhs, env)),
+            } => {
+                if let Some(elems) = self.try_expand_static_set_with_env(expr, env) {
+                    if !elems.is_empty() && elems.len() <= 64 {
+                        return Some(ScalarType::BitSet(elems));
+                    }
+                }
+                self.infer_set_expr_type(lhs, env)
+                    .or_else(|| self.infer_set_expr_type(rhs, env))
+            }
             Expr::SetFilter { domain, .. } => self.infer_set_expr_type(domain, env),
             Expr::SetMap { body, .. } => {
                 if matches!(body.as_ref(), Expr::Tuple(t) if t.len() == 2) {
@@ -1144,10 +1294,27 @@ impl<'a> Lowerer<'a> {
                         }
                         Expr::Ident(id) if env.contains_key(id) => {
                             let bound = env.get(id).unwrap().clone();
-                            if let EnvVal::ModelElem(ref e) = bound {
-                                arg_labels.push(e.clone());
+                            match bound {
+                                EnvVal::LocalOp(ref d) if d.params.is_empty() => {
+                                    if let Ok(fe) = self.lower_value_expr(&d.body, env, None, false)
+                                    {
+                                        let set_ty = self.infer_set_expr_type(&d.body, env);
+                                        child_env.insert(
+                                            param.clone(),
+                                            EnvVal::FlatVal { expr: fe, set_ty },
+                                        );
+                                    } else {
+                                        child_env.insert(param.clone(), bound);
+                                    }
+                                }
+                                EnvVal::ModelElem(ref e) => {
+                                    arg_labels.push(e.clone());
+                                    child_env.insert(param.clone(), bound);
+                                }
+                                _ => {
+                                    child_env.insert(param.clone(), bound);
+                                }
                             }
-                            child_env.insert(param.clone(), bound);
                         }
                         Expr::Str(s) => {
                             child_env.insert(param.clone(), EnvVal::StrVal(s.clone()));
@@ -1292,8 +1459,26 @@ impl<'a> Lowerer<'a> {
                 Ok(out)
             }
 
-            // Large integer range -> symbolic input wire + range guard.
+            // Small constant integer range (e.g. `1..2`, `0..N-1`) -> unroll; large range -> symbolic input wire.
             Expr::Range { lo, hi } => {
+                if let (Some(l), Some(h)) = (
+                    eval_const_u64(lo, &self.config.constants),
+                    eval_const_u64(hi, &self.config.constants),
+                ) {
+                    if h >= l && (h - l) <= 32 {
+                        let mut out = Vec::new();
+                        for v in l..=h {
+                            let mut child_env = env.clone();
+                            child_env.insert(var.to_string(), EnvVal::ModelElem(v.to_string()));
+                            out.extend(self.lower_action_expr(
+                                body,
+                                &child_env,
+                                partials.clone(),
+                            )?);
+                        }
+                        return Ok(out);
+                    }
+                }
                 let lo_val = self.lower_value_expr(lo, env, None, false)?;
                 let hi_val = self.lower_value_expr(hi, env, None, false)?;
                 let input_id = self.inputs.len();
@@ -1340,13 +1525,12 @@ impl<'a> Lowerer<'a> {
                 Ok(out)
             }
 
-            // Finite set union with string literal: `Accounts \cup {"-"}`
+            // Static finite set union or difference: `Accounts \cup {"-"}`, `Node \ {0}`, `Node \ {i}`
             Expr::Binary {
-                op: BinOp::SetCup,
-                lhs,
-                rhs,
-            } if self.try_expand_static_set(domain).is_some() => {
-                let elems = self.try_expand_static_set(domain).unwrap();
+                op: BinOp::SetCup | BinOp::SetMinus,
+                ..
+            } if self.try_expand_static_set_with_env(domain, env).is_some() => {
+                let elems = self.try_expand_static_set_with_env(domain, env).unwrap();
                 let mut out = Vec::new();
                 for elem in elems {
                     let mut child_env = env.clone();
@@ -1495,16 +1679,54 @@ impl<'a> Lowerer<'a> {
     }
 
     fn try_expand_static_set(&self, expr: &Expr) -> Option<Vec<String>> {
+        self.try_expand_static_set_with_env(expr, &BTreeMap::new())
+    }
+
+    fn try_expand_static_set_with_env(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, EnvVal>,
+    ) -> Option<Vec<String>> {
         match expr {
-            Expr::Ident(name) => self.finite_sets.get(name).cloned(),
+            Expr::Ident(name) => {
+                if let Some(elems) = self.finite_sets.get(name) {
+                    return Some(elems.clone());
+                }
+                if let Some(def) = self.defs.get(name) {
+                    if def.params.is_empty() {
+                        return self.try_expand_static_set_with_env(&def.body, env);
+                    }
+                }
+                None
+            }
+            Expr::Domain(inner) => match self.resolve_static_layout(inner, env) {
+                Some(VarLayout::Map { domain, .. }) => Some(domain),
+                Some(VarLayout::Seq { max_len, .. }) => {
+                    Some((1..=max_len).map(|i| i.to_string()).collect())
+                }
+                _ => None,
+            },
+            Expr::Range { lo, hi } => {
+                let l = eval_const_u64(lo, &self.config.constants)?;
+                let h = eval_const_u64(hi, &self.config.constants)?;
+                if h >= l && (h - l) <= 64 {
+                    Some((l..=h).map(|x| x.to_string()).collect())
+                } else {
+                    None
+                }
+            }
             Expr::SetEnum(elems) => {
                 let mut out = Vec::new();
                 for e in elems {
-                    match e {
-                        Expr::Str(s) => out.push(s.clone()),
-                        Expr::Int(v) => out.push(v.to_string()),
-                        Expr::Ident(s) => out.push(s.clone()),
-                        _ => return None,
+                    if let Some(st) = self.try_resolve_static_elem(e, env) {
+                        out.push(st);
+                    } else {
+                        match e {
+                            Expr::Str(s) => out.push(s.clone()),
+                            Expr::Int(v) => out.push(v.to_string()),
+                            Expr::Ident(s) => out.push(s.clone()),
+                            _ => return None,
+                        }
                     }
                 }
                 Some(out)
@@ -1514,14 +1736,23 @@ impl<'a> Lowerer<'a> {
                 lhs,
                 rhs,
             } => {
-                let mut l = self.try_expand_static_set(lhs)?;
-                let r = self.try_expand_static_set(rhs)?;
+                let mut l = self.try_expand_static_set_with_env(lhs, env)?;
+                let r = self.try_expand_static_set_with_env(rhs, env)?;
                 for x in r {
                     if !l.contains(&x) {
                         l.push(x);
                     }
                 }
                 Some(l)
+            }
+            Expr::Binary {
+                op: BinOp::SetMinus,
+                lhs,
+                rhs,
+            } => {
+                let l = self.try_expand_static_set_with_env(lhs, env)?;
+                let r = self.try_expand_static_set_with_env(rhs, env)?;
+                Some(l.into_iter().filter(|x| !r.contains(x)).collect())
             }
             _ => None,
         }
@@ -1612,8 +1843,9 @@ impl<'a> Lowerer<'a> {
             .ok_or_else(|| format!("Unknown variable '{}' in primed update", var_name))?
             .clone();
 
-        let val = self.lower_layout_expr(rhs, &layout, env, false)?;
-        self.write_layout_updates(&layout, &val, updates);
+        let val = self.lower_layout_expr(rhs, &layout, env, true)?;
+        let resolved_val = substitute_layout_next_vars(&val, updates);
+        self.write_layout_updates(&layout, &resolved_val, updates);
         Ok(())
     }
 
@@ -1685,6 +1917,9 @@ impl<'a> Lowerer<'a> {
                 }
                 if let Some(EnvVal::Expr(e)) = env.get(name) {
                     return self.lower_layout_expr(e, template, env, allow_next);
+                }
+                if let Some(EnvVal::FlatVal { expr, .. }) = env.get(name) {
+                    return Ok(LayoutVal::Scalar(expr.clone()));
                 }
                 if let Some(EnvVal::VarRef(v)) = env.get(name) {
                     if let Some(l) = self.layouts.get(v) {
@@ -2576,6 +2811,7 @@ impl<'a> Lowerer<'a> {
                             value: *mask,
                             width: (universe.len() as u32).max(1),
                         }),
+                        EnvVal::FlatVal { expr, .. } => Ok(expr.clone()),
                     };
                 }
                 if let Some(cval) = self.config.constants.get(name) {
@@ -2586,6 +2822,16 @@ impl<'a> Lowerer<'a> {
                         }),
                         ConstValue::Bool(b) => Ok(FlatExpr::BoolConst(*b)),
                         ConstValue::ModelSet(elems) => {
+                            if let Some(ScalarType::BitSet(target_univ)) = set_hint {
+                                let width = (target_univ.len() as u32).max(1);
+                                let mut mask = 0u64;
+                                for e in elems {
+                                    if let Some(idx) = target_univ.iter().position(|u| u == e) {
+                                        mask |= 1u64 << idx;
+                                    }
+                                }
+                                return Ok(FlatExpr::BitVecConst { value: mask, width });
+                            }
                             let width = (elems.len() as u32).max(1);
                             let full = (1u64 << elems.len()) - 1;
                             Ok(FlatExpr::BitVecConst { value: full, width })
@@ -2593,6 +2839,16 @@ impl<'a> Lowerer<'a> {
                     };
                 }
                 if let Some(elems) = self.finite_sets.get(name) {
+                    if let Some(ScalarType::BitSet(target_univ)) = set_hint {
+                        let width = (target_univ.len() as u32).max(1);
+                        let mut mask = 0u64;
+                        for e in elems {
+                            if let Some(idx) = target_univ.iter().position(|u| u == e) {
+                                mask |= 1u64 << idx;
+                            }
+                        }
+                        return Ok(FlatExpr::BitVecConst { value: mask, width });
+                    }
                     let width = (elems.len() as u32).max(1);
                     let full = (1u64 << elems.len()) - 1;
                     return Ok(FlatExpr::BitVecConst { value: full, width });
@@ -2809,7 +3065,24 @@ impl<'a> Lowerer<'a> {
                         }
                         Expr::Ident(id) if env.contains_key(id) => {
                             let existing = env.get(id).unwrap().clone();
-                            child_env.insert(p.clone(), existing);
+                            match existing {
+                                EnvVal::LocalOp(ref d) if d.params.is_empty() => {
+                                    if let Ok(fe) =
+                                        self.lower_value_expr(&d.body, env, at_val, allow_next)
+                                    {
+                                        let set_ty = self.infer_set_expr_type(&d.body, env);
+                                        child_env.insert(
+                                            p.clone(),
+                                            EnvVal::FlatVal { expr: fe, set_ty },
+                                        );
+                                    } else {
+                                        child_env.insert(p.clone(), existing);
+                                    }
+                                }
+                                _ => {
+                                    child_env.insert(p.clone(), existing);
+                                }
+                            }
                         }
                         Expr::Ident(id) if self.layouts.contains_key(id) => {
                             child_env.insert(p.clone(), EnvVal::VarRef(id.clone()));
@@ -2911,6 +3184,172 @@ impl<'a> Lowerer<'a> {
             } => {
                 let inner = self.lower_value_expr(expr, env, at_val, allow_next)?;
                 Ok(not_expr(inner))
+            }
+
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
+                let inner = self.lower_value_expr(expr, env, at_val, allow_next)?;
+                let w = inner.width(&self.vars, &self.inputs);
+                let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                if let FlatExpr::BitVecConst { value, .. } = inner {
+                    return Ok(FlatExpr::BitVecConst {
+                        value: (0u64.wrapping_sub(value)) & mask,
+                        width: w,
+                    });
+                }
+                Ok(FlatExpr::Binary {
+                    op: FlatBinOp::Sub,
+                    lhs: Box::new(FlatExpr::BitVecConst { value: 0, width: w }),
+                    rhs: Box::new(inner),
+                    width: w,
+                })
+            }
+
+            Expr::Range { .. } => {
+                let elems = self
+                    .try_expand_static_set_with_env(expr, env)
+                    .ok_or_else(|| {
+                        format!("Cannot lower dynamic range {:?} as a set value", expr)
+                    })?;
+                if let Some(ScalarType::BitSet(target_univ)) = set_hint {
+                    let width = (target_univ.len() as u32).max(1);
+                    let mut mask = 0u64;
+                    for e in &elems {
+                        if let Some(idx) = target_univ.iter().position(|u| u == e) {
+                            mask |= 1u64 << idx;
+                        }
+                    }
+                    return Ok(FlatExpr::BitVecConst { value: mask, width });
+                }
+                let width = (elems.len() as u32).max(1);
+                let full = if elems.len() >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << elems.len()) - 1
+                };
+                Ok(FlatExpr::BitVecConst { value: full, width })
+            }
+
+            Expr::Domain(inner) => {
+                let elems = self
+                    .try_expand_static_set_with_env(expr, env)
+                    .ok_or_else(|| format!("Unsupported DOMAIN operand {:?}", inner))?;
+                let width = (elems.len() as u32).max(1);
+                let full = if elems.len() >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << elems.len()) - 1
+                };
+                Ok(FlatExpr::BitVecConst { value: full, width })
+            }
+
+            Expr::BigUnion(inner) => {
+                let hint = set_hint
+                    .cloned()
+                    .or_else(|| self.infer_set_expr_type(inner, env));
+                match inner.as_ref() {
+                    Expr::SetEnum(elems) => {
+                        let w = hint
+                            .as_ref()
+                            .map(|t| t.bit_width())
+                            .unwrap_or_else(|| self.bitset_width());
+                        let mut acc = FlatExpr::BitVecConst { value: 0, width: w };
+                        for e in elems {
+                            let v = self.lower_value_expr_with_hint(
+                                e,
+                                env,
+                                at_val,
+                                allow_next,
+                                hint.as_ref(),
+                            )?;
+                            let vw = v.width(&self.vars, &self.inputs);
+                            acc = FlatExpr::Binary {
+                                op: FlatBinOp::BitOr,
+                                lhs: Box::new(acc),
+                                rhs: Box::new(v),
+                                width: vw,
+                            };
+                        }
+                        Ok(acc)
+                    }
+                    Expr::SetMap { body, binders } => self.lower_big_union_set_map(
+                        body,
+                        binders,
+                        env,
+                        at_val,
+                        allow_next,
+                        hint.as_ref(),
+                    ),
+                    other => Err(format!("Unsupported UNION operand {:?}", other)),
+                }
+            }
+
+            Expr::Choose { var, domain, body } => {
+                let elems = self
+                    .try_expand_static_set_with_env(domain, env)
+                    .ok_or_else(|| format!("Unsupported CHOOSE domain {:?}", domain))?;
+                if elems.is_empty() {
+                    return Err("CHOOSE over empty domain".to_string());
+                }
+                // Build ITE chain picking the first element satisfying `body`.
+                let last_elem = elems.last().unwrap();
+                let mut last_env = env.clone();
+                last_env.insert(var.clone(), EnvVal::ModelElem(last_elem.clone()));
+                let mut acc = self.lower_value_expr(
+                    &Expr::Ident(var.clone()),
+                    &last_env,
+                    at_val,
+                    allow_next,
+                )?;
+                let vw = acc.width(&self.vars, &self.inputs);
+                for elem in elems[..elems.len() - 1].iter().rev() {
+                    let mut ce = env.clone();
+                    ce.insert(var.clone(), EnvVal::ModelElem(elem.clone()));
+                    let cond = self.lower_value_expr(body, &ce, at_val, allow_next)?;
+                    let val =
+                        self.lower_value_expr(&Expr::Ident(var.clone()), &ce, at_val, allow_next)?;
+                    acc = match cond {
+                        FlatExpr::BoolConst(true) => val,
+                        FlatExpr::BoolConst(false) => acc,
+                        _ => FlatExpr::Ite {
+                            cond: Box::new(cond),
+                            then_br: Box::new(val),
+                            else_br: Box::new(acc),
+                            width: vw,
+                        },
+                    };
+                }
+                Ok(acc)
+            }
+
+            Expr::Enabled(act_expr) => {
+                // ENABLED A is true iff at least one guarded action lowered from A is enabled.
+                let mut clone_lowerer = Lowerer {
+                    module: self.module,
+                    config: self.config,
+                    opts: self.opts.clone(),
+                    defs: self.defs.clone(),
+                    vars: self.vars.clone(),
+                    layouts: self.layouts.clone(),
+                    inputs: self.inputs.clone(),
+                    finite_sets: self.finite_sets.clone(),
+                    default_universe: self.default_universe.clone(),
+                    enum_ty: self.enum_ty.clone(),
+                    inferred_set_types: self.inferred_set_types.clone(),
+                };
+                let seed = vec![PartialAction {
+                    label: "enabled".to_string(),
+                    guard: FlatExpr::BoolConst(true),
+                    updates: BTreeMap::new(),
+                }];
+                let partials = clone_lowerer.lower_action_expr(act_expr, env, seed)?;
+                let mut acc = FlatExpr::BoolConst(false);
+                for p in partials {
+                    acc = or_expr(acc, p.guard);
+                }
+                Ok(acc)
             }
 
             Expr::Binary { op, lhs, rhs } => {
@@ -3131,7 +3570,30 @@ impl<'a> Lowerer<'a> {
                                 width: *aw,
                             })
                         }
+                        BinOp::Mul => {
+                            return Ok(FlatExpr::BitVecConst {
+                                value: a.wrapping_mul(*b) & mask,
+                                width: *aw,
+                            })
+                        }
+                        BinOp::Div => {
+                            return Ok(FlatExpr::BitVecConst {
+                                value: if *b == 0 { 0 } else { (a / b) & mask },
+                                width: *aw,
+                            })
+                        }
+                        BinOp::Mod => {
+                            return Ok(FlatExpr::BitVecConst {
+                                value: if *b == 0 { 0 } else { (a % b) & mask },
+                                width: *aw,
+                            })
+                        }
                         _ => {}
+                    }
+                }
+                if let (FlatExpr::BoolConst(a), FlatExpr::BoolConst(b)) = (&l_expr, &r_expr) {
+                    if *op == BinOp::Iff {
+                        return Ok(FlatExpr::BoolConst(a == b));
                     }
                 }
 
@@ -3139,6 +3601,7 @@ impl<'a> Lowerer<'a> {
                     BinOp::And => return Ok(and_expr(l_expr, r_expr)),
                     BinOp::Or => return Ok(or_expr(l_expr, r_expr)),
                     BinOp::Implies => return Ok(implies_expr(l_expr, r_expr)),
+                    BinOp::Iff => (FlatBinOp::Eq, 1),
                     BinOp::Eq => (FlatBinOp::Eq, 1),
                     BinOp::Neq => (FlatBinOp::Neq, 1),
                     BinOp::Lt => (FlatBinOp::Ult, 1),
@@ -3147,6 +3610,9 @@ impl<'a> Lowerer<'a> {
                     BinOp::Ge => (FlatBinOp::Ugte, 1),
                     BinOp::Add => (FlatBinOp::Add, l_expr.width(&self.vars, &self.inputs)),
                     BinOp::Sub => (FlatBinOp::Sub, l_expr.width(&self.vars, &self.inputs)),
+                    BinOp::Mul => (FlatBinOp::Mul, l_expr.width(&self.vars, &self.inputs)),
+                    BinOp::Div => (FlatBinOp::Udiv, l_expr.width(&self.vars, &self.inputs)),
+                    BinOp::Mod => (FlatBinOp::Urem, l_expr.width(&self.vars, &self.inputs)),
                     _ => return Err(format!("Unsupported binary op {:?}", op)),
                 };
                 Ok(FlatExpr::Binary {
@@ -3404,6 +3870,48 @@ impl<'a> Lowerer<'a> {
         Ok(acc)
     }
 
+    fn lower_big_union_set_map(
+        &self,
+        body: &Expr,
+        binders: &[(String, Expr)],
+        env: &BTreeMap<String, EnvVal>,
+        at_val: Option<&FlatExpr>,
+        allow_next: bool,
+        set_hint: Option<&ScalarType>,
+    ) -> Result<FlatExpr, String> {
+        if binders.is_empty() {
+            return self.lower_value_expr_with_hint(body, env, at_val, allow_next, set_hint);
+        }
+        let (var, dom) = &binders[0];
+        let rest = &binders[1..];
+        let elems = self
+            .try_expand_static_set_with_env(dom, env)
+            .ok_or_else(|| format!("Unsupported UNION SetMap domain {:?}", dom))?;
+        let mut acc: Option<FlatExpr> = None;
+        for elem in elems {
+            let mut ce = env.clone();
+            ce.insert(var.clone(), EnvVal::ModelElem(elem));
+            let sub =
+                self.lower_big_union_set_map(body, rest, &ce, at_val, allow_next, set_hint)?;
+            let w = sub.width(&self.vars, &self.inputs);
+            acc = Some(match acc {
+                None => sub,
+                Some(prev) => FlatExpr::Binary {
+                    op: FlatBinOp::BitOr,
+                    lhs: Box::new(prev),
+                    rhs: Box::new(sub),
+                    width: w,
+                },
+            });
+        }
+        Ok(acc.unwrap_or(FlatExpr::BitVecConst {
+            value: 0,
+            width: set_hint
+                .map(|t| t.bit_width())
+                .unwrap_or_else(|| self.bitset_width()),
+        }))
+    }
+
     fn lower_unchanged_predicate(
         &self,
         expr: &Expr,
@@ -3530,22 +4038,75 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Static finite set (`RM`, `Targets`, `Workspaces`, `Accounts`, `Rows`)
-        if let Expr::Ident(name) = domain {
-            if let Some(elems) = self.finite_sets.get(name) {
+        // Dynamic integer range (e.g. `\E j \in 0..tpos : color[j] = "black"` in EWD840)
+        if let Expr::Range { lo, hi } = domain {
+            if let (Some(l), Some(h)) = (
+                eval_const_u64(lo, &self.config.constants),
+                eval_const_u64(hi, &self.config.constants),
+            ) {
+                if h >= l && (h - l) <= 64 {
+                    let mut acc = FlatExpr::BoolConst(is_forall);
+                    for v in l..=h {
+                        let mut child_env = env.clone();
+                        child_env.insert(var.to_string(), EnvVal::ModelElem(v.to_string()));
+                        let term = self.lower_value_expr(body, &child_env, at_val, allow_next)?;
+                        acc = if is_forall {
+                            and_expr(acc, term)
+                        } else {
+                            or_expr(acc, term)
+                        };
+                    }
+                    return Ok(acc);
+                }
+            }
+            if let Some(l) = eval_const_u64(lo, &self.config.constants) {
+                // Bound dynamic upper limit using the largest numeric element in finite_sets.
+                let max_hi = self
+                    .finite_sets
+                    .values()
+                    .flat_map(|vs| vs.iter().filter_map(|s| s.parse::<u64>().ok()))
+                    .max()
+                    .unwrap_or(l + 8);
+                let hi_flat = self.lower_value_expr(hi, env, at_val, allow_next)?;
+                let hw = hi_flat.width(&self.vars, &self.inputs);
                 let mut acc = FlatExpr::BoolConst(is_forall);
-                for elem in elems {
+                for v in l..=max_hi {
+                    let in_bounds = FlatExpr::Binary {
+                        op: FlatBinOp::Ulte,
+                        lhs: Box::new(FlatExpr::BitVecConst {
+                            value: v,
+                            width: hw,
+                        }),
+                        rhs: Box::new(hi_flat.clone()),
+                        width: 1,
+                    };
                     let mut child_env = env.clone();
-                    child_env.insert(var.to_string(), EnvVal::ModelElem(elem.clone()));
+                    child_env.insert(var.to_string(), EnvVal::ModelElem(v.to_string()));
                     let term = self.lower_value_expr(body, &child_env, at_val, allow_next)?;
                     acc = if is_forall {
-                        and_expr(acc, term)
+                        and_expr(acc, implies_expr(in_bounds, term))
                     } else {
-                        or_expr(acc, term)
+                        or_expr(acc, and_expr(in_bounds, term))
                     };
                 }
                 return Ok(acc);
             }
+        }
+
+        // Static finite set (`RM`, `Node`, `P`, `DOMAIN f`, `Node \ {i}`, etc.)
+        if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
+            let mut acc = FlatExpr::BoolConst(is_forall);
+            for elem in elems {
+                let mut child_env = env.clone();
+                child_env.insert(var.to_string(), EnvVal::ModelElem(elem));
+                let term = self.lower_value_expr(body, &child_env, at_val, allow_next)?;
+                acc = if is_forall {
+                    and_expr(acc, term)
+                } else {
+                    or_expr(acc, term)
+                };
+            }
+            return Ok(acc);
         }
 
         // Dynamic bitmask (`Kept`, `Shown`, `r.todo`, `files`, `accepted`, etc.)
@@ -3651,15 +4212,39 @@ impl<'a> Lowerer<'a> {
             });
         }
 
-        // `x \in BOOLEAN` -> always true for boolean values
-        if matches!(resolved_rhs, Expr::Ident(n) if n == "BOOLEAN") {
+        // `x \in BOOLEAN | Nat | Int` -> always true for typed scalar slots
+        if matches!(resolved_rhs, Expr::Ident(n) if matches!(n.as_str(), "BOOLEAN" | "Nat" | "Int"))
+        {
             return Ok(FlatExpr::BoolConst(true));
+        }
+
+        // `f \in [D -> C]` -> `\A d \in D : f[d] \in C`
+        if let Expr::FuncSet { domain, codomain } = resolved_rhs {
+            if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
+                let mut acc = FlatExpr::BoolConst(true);
+                for elem in elems {
+                    let arg_expr = if let Ok(n) = elem.parse::<u64>() {
+                        Expr::Int(n)
+                    } else {
+                        Expr::Str(elem.clone())
+                    };
+                    let app = Expr::FuncApp {
+                        func: Box::new(lhs.clone()),
+                        arg: Box::new(arg_expr),
+                    };
+                    let m = self.lower_membership(&app, codomain, env, at_val, allow_next)?;
+                    acc = and_expr(acc, m);
+                }
+                return Ok(acc);
+            }
         }
 
         // `x \in SUBSET S`, `x \in (SUBSET S \ {{}})`, `x \in lo..hi`
         match resolved_rhs {
             Expr::Subset(inner) => {
-                let hint = self.infer_set_expr_type(inner, env);
+                let hint = self
+                    .infer_set_expr_type(lhs, env)
+                    .or_else(|| self.infer_set_expr_type(inner, env));
                 let l =
                     self.lower_value_expr_with_hint(lhs, env, at_val, allow_next, hint.as_ref())?;
                 let r =
@@ -3686,7 +4271,9 @@ impl<'a> Lowerer<'a> {
                 rhs: s_rhs,
             } if matches!(s_lhs.as_ref(), Expr::Subset(_)) => {
                 if let Expr::Subset(inner) = s_lhs.as_ref() {
-                    let hint = self.infer_set_expr_type(inner, env);
+                    let hint = self
+                        .infer_set_expr_type(lhs, env)
+                        .or_else(|| self.infer_set_expr_type(inner, env));
                     let l = self.lower_value_expr_with_hint(
                         lhs,
                         env,
@@ -3753,9 +4340,9 @@ impl<'a> Lowerer<'a> {
             _ => {}
         }
 
-        // Case 1: `x \in {"a", "b"}` or `x \in {FALSE}`
+        // Case 1: `x \in {"a", "b"}`, `x \in {FALSE}`, or `x \in {1, 2}`
         if let Expr::SetEnum(elems) = resolved_rhs {
-            if !elems.is_empty() && !matches!(&elems[0], Expr::Int(_)) {
+            if !elems.is_empty() {
                 let l = self.lower_value_expr(lhs, env, at_val, allow_next)?;
                 let mut acc = FlatExpr::BoolConst(false);
                 for e in elems {
@@ -4588,8 +5175,92 @@ fn short_expr_name(expr: &Expr) -> String {
     }
 }
 
+fn eval_const_u64(expr: &Expr, constants: &BTreeMap<String, ConstValue>) -> Option<u64> {
+    match expr {
+        Expr::Int(v) => Some(*v),
+        Expr::Ident(c) => match constants.get(c) {
+            Some(ConstValue::Int(v)) => Some(*v),
+            _ => None,
+        },
+        Expr::Binary { op, lhs, rhs } => {
+            let a = eval_const_u64(lhs, constants)?;
+            let b = eval_const_u64(rhs, constants)?;
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                BinOp::Mod => a.checked_rem(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn substitute_next_vars(expr: &FlatExpr, updates: &BTreeMap<usize, FlatExpr>) -> FlatExpr {
+    match expr {
+        FlatExpr::NextVar(id) => updates.get(id).cloned().unwrap_or(FlatExpr::Var(*id)),
+        FlatExpr::Not(e) => FlatExpr::Not(Box::new(substitute_next_vars(e, updates))),
+        FlatExpr::BitNot { expr, width } => FlatExpr::BitNot {
+            expr: Box::new(substitute_next_vars(expr, updates)),
+            width: *width,
+        },
+        FlatExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            width,
+        } => FlatExpr::Binary {
+            op: op.clone(),
+            lhs: Box::new(substitute_next_vars(lhs, updates)),
+            rhs: Box::new(substitute_next_vars(rhs, updates)),
+            width: *width,
+        },
+        FlatExpr::Ite {
+            cond,
+            then_br,
+            else_br,
+            width,
+        } => FlatExpr::Ite {
+            cond: Box::new(substitute_next_vars(cond, updates)),
+            then_br: Box::new(substitute_next_vars(then_br, updates)),
+            else_br: Box::new(substitute_next_vars(else_br, updates)),
+            width: *width,
+        },
+        other => other.clone(),
+    }
+}
+
+fn substitute_layout_next_vars(val: &LayoutVal, updates: &BTreeMap<usize, FlatExpr>) -> LayoutVal {
+    match val {
+        LayoutVal::Scalar(fe) => LayoutVal::Scalar(substitute_next_vars(fe, updates)),
+        LayoutVal::Record(fields) => LayoutVal::Record(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute_layout_next_vars(v, updates)))
+                .collect(),
+        ),
+        LayoutVal::Map { domain, slots } => LayoutVal::Map {
+            domain: domain.clone(),
+            slots: slots
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute_layout_next_vars(v, updates)))
+                .collect(),
+        },
+        LayoutVal::Seq { len, elems } => LayoutVal::Seq {
+            len: substitute_next_vars(len, updates),
+            elems: elems
+                .iter()
+                .map(|e| substitute_layout_next_vars(e, updates))
+                .collect(),
+        },
+    }
+}
+
 fn contains_leads_to(expr: &Expr) -> bool {
     match expr {
+        Expr::AlwaysEventually(_) => true,
         Expr::Binary {
             op: BinOp::LeadsTo, ..
         } => true,
@@ -4604,7 +5275,19 @@ fn contains_leads_to(expr: &Expr) -> bool {
 fn contains_weak_fairness(expr: &Expr) -> bool {
     match expr {
         Expr::WeakFairness { .. } => true,
+        Expr::Binary { lhs, rhs, .. } => contains_weak_fairness(lhs) || contains_weak_fairness(rhs),
         Expr::Forall { body, .. } | Expr::Exists { body, .. } => contains_weak_fairness(body),
+        _ => false,
+    }
+}
+
+fn contains_strong_fairness(expr: &Expr) -> bool {
+    match expr {
+        Expr::StrongFairness { .. } => true,
+        Expr::Binary { lhs, rhs, .. } => {
+            contains_strong_fairness(lhs) || contains_strong_fairness(rhs)
+        }
+        Expr::Forall { body, .. } | Expr::Exists { body, .. } => contains_strong_fairness(body),
         _ => false,
     }
 }

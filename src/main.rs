@@ -225,6 +225,7 @@ fn main() {
     let mut solver_bin = "auto".to_string();
     let mut int_width: u32 = 64;
     let mut native_opts = NativeOptions::default();
+    let mut cli_deadlock_override = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -279,6 +280,7 @@ fn main() {
             }
             "-deadlock" | "--no-deadlock" => {
                 native_opts.check_deadlock = false;
+                cli_deadlock_override = true;
             }
             "--low-mem" => {
                 native_opts.low_mem = true;
@@ -371,8 +373,14 @@ fn main() {
         0.0
     };
 
+    if !cli_deadlock_override {
+        if let Some(cfg_dl) = flat.check_deadlock {
+            native_opts.check_deadlock = cfg_dl;
+        }
+    }
+
     println!(
-        "[zorn] Compiled '{}' in {:.2} ms | {} vars ({} bits) | {} actions | {} action props | {} liveness ({} WF) | POR independence: {:.1}%",
+        "[zorn] Compiled '{}' in {:.2} ms | {} vars ({} bits) | {} actions | {} action props | {} liveness ({} WF, {} SF) | POR independence: {:.1}%",
         flat.module_name,
         compile_ms,
         flat.vars.len(),
@@ -381,6 +389,7 @@ fn main() {
         flat.action_properties.len(),
         flat.liveness_properties.len(),
         flat.weak_fairness.len(),
+        flat.strong_fairness.len(),
         indep_pct
     );
     if !flat.skipped_properties.is_empty() {

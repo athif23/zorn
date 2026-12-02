@@ -310,13 +310,30 @@ PROPERTIES EventuallyDone
     });
     match outcome {
         NativeOutcome::Unsafe {
-            violated_property, ..
+            violated_property,
+            trace,
+            ..
         } => {
             assert!(
                 violated_property.contains("LIVENESS")
                     && violated_property.contains("EventuallyDone"),
                 "Unexpected property name: {}",
                 violated_property
+            );
+            assert_eq!(
+                trace.len(),
+                2,
+                "Stuttering lasso should include Init + stuttering step"
+            );
+            assert!(trace[0].0.is_none());
+            assert!(
+                trace[1]
+                    .0
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Stuttering forever"),
+                "Expected stuttering label, got {:?}",
+                trace[1].0
             );
         }
         other => panic!(
@@ -336,7 +353,7 @@ Init == state = "a"
 Ping == state = "a" /\ state' = "b"
 Pong == state = "b" /\ state' = "a"
 Escape == state = "a" /\ state' = "done"
-Next == Ping \/ Pong \/ Escape
+Next == Ping \/ Pong \/ Escape \/ UNCHANGED vars
 Spec == Init /\ [][Next]_vars /\ WF_vars(Ping) /\ WF_vars(Pong)
 TypeOK == state \in {"a", "b", "done"}
 EventuallyDone == (state = "a") ~> (state = "done")
@@ -355,13 +372,27 @@ PROPERTIES EventuallyDone
     });
     match outcome {
         NativeOutcome::Unsafe {
-            violated_property, ..
+            violated_property,
+            trace,
+            ..
         } => {
             assert!(
                 violated_property.contains("LIVENESS")
                     && violated_property.contains("EventuallyDone"),
                 "Unexpected property name: {}",
                 violated_property
+            );
+            assert!(
+                trace.len() >= 3,
+                "Fair livelock lasso should include prefix + full cycle, got len {}",
+                trace.len()
+            );
+            assert!(trace[0].0.is_none());
+            let last_lbl = trace.last().and_then(|(a, _)| a.as_deref()).unwrap_or("");
+            assert!(
+                last_lbl.contains("loops back to State 0"),
+                "Expected closing loop label, got '{}'",
+                last_lbl
             );
         }
         other => panic!(
@@ -398,7 +429,7 @@ Pop ==
     /\ Len(q) > 0
     /\ q' = Tail(q)
     /\ UNCHANGED <<seen, nextId>>
-Next == Push \/ UseOne \/ Pop
+Next == Push \/ UseOne \/ Pop \/ UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 BoundOK == Len(q) <= MaxItems /\ (Len(q) > 0 => Head(q).id \in seen)
 ====
@@ -450,7 +481,7 @@ Revoke ==
         /\ whole # {}
         /\ accepted' = accepted \ whole
         /\ UNCHANGED <<chan, grants, nextGen>>
-Next == Connect \/ Revoke
+Next == Connect \/ Revoke \/ UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 GenValid == \A w \in Workspaces, a \in Accounts : chan[w][a].state = "ok" => <<chan[w][a].gen, a>> \in grants
 ====
@@ -511,5 +542,124 @@ fn test_low_mem_mode_safe_and_unsafe() {
     match outcome_bug {
         NativeOutcome::Unsafe { .. } => {}
         other => panic!("Expected Unsafe in low_mem mode, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_deadlock_detected_and_disabled() {
+    let tla = r#"
+---- MODULE DeadlockDemo ----
+EXTENDS Naturals
+VARIABLES step
+vars == <<step>>
+Init == step = 0
+Advance == step < 2 /\ step' = step + 1
+Next == Advance
+Spec == Init /\ [][Next]_vars
+Bound == step <= 2
+====
+"#;
+    let cfg = r#"
+SPECIFICATION Spec
+INVARIANTS Bound
+"#;
+    let flat = compile_inline(tla, cfg, 8);
+    let engine = NativeEngine::new(&flat);
+
+    // Default (single/POR), parallel, and low-mem all catch DEADLOCK with the exact 3-state trace.
+    for opts in [
+        NativeOptions {
+            workers: 1,
+            enable_por: true,
+            ..NativeOptions::default()
+        },
+        NativeOptions {
+            workers: 2,
+            enable_por: false,
+            ..NativeOptions::default()
+        },
+        NativeOptions {
+            workers: 2,
+            low_mem: true,
+            ..NativeOptions::default()
+        },
+    ] {
+        match engine.check(&opts) {
+            NativeOutcome::Unsafe {
+                violated_property,
+                trace,
+                ..
+            } => {
+                assert_eq!(violated_property, "DEADLOCK");
+                assert_eq!(trace.len(), 3, "Expected 3-state trace 0 -> 1 -> 2");
+                assert!(trace[0].0.is_none());
+                assert_eq!(trace[1].0.as_deref(), Some("Advance"));
+                assert_eq!(trace[2].0.as_deref(), Some("Advance"));
+            }
+            other => panic!("Expected DEADLOCK violation, got {:?}", other),
+        }
+    }
+
+    // Disabling deadlock checking (-deadlock / --no-deadlock) reports ExhaustiveSafe (3 states).
+    match engine.check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(stats) => assert_eq!(stats.states_explored, 3),
+        other => panic!(
+            "Expected ExhaustiveSafe with check_deadlock=false, got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_low_mem_recovers_full_shortest_trace() {
+    let tla = r#"
+---- MODULE DeepBug ----
+EXTENDS Naturals
+VARIABLES x
+vars == <<x>>
+Init == x = 0
+Inc == x < 10 /\ x' = x + 1
+Next == Inc \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+SmallX == x < 4
+====
+"#;
+    let cfg = r#"
+SPECIFICATION Spec
+INVARIANTS SmallX
+"#;
+    let flat = compile_inline(tla, cfg, 8);
+    let engine = NativeEngine::new(&flat);
+    let outcome = engine.check(&NativeOptions {
+        workers: 2,
+        low_mem: true,
+        ..NativeOptions::default()
+    });
+    match outcome {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(
+                trace.len(),
+                5,
+                "Expected full 5-state trace 0 -> 1 -> 2 -> 3 -> 4"
+            );
+            assert!(trace[0].0.is_none());
+            for step in &trace[1..] {
+                assert_eq!(step.0.as_deref(), Some("Inc"));
+            }
+            assert_eq!(trace[4].1[0].1, "4");
+        }
+        other => panic!(
+            "Expected Unsafe with recovered trace in low_mem, got {:?}",
+            other
+        ),
     }
 }

@@ -16,7 +16,7 @@ pub fn run_solver(
     state_symbols: &[(String, ScalarType)],
 ) -> Result<CheckOutcome, String> {
     let resolved_bin = if solver_bin == "auto" {
-        detect_default_solver()
+        detect_default_solver().unwrap_or_else(|| "rIC3".to_string())
     } else {
         solver_bin.to_string()
     };
@@ -64,22 +64,35 @@ pub fn run_solver(
     Ok(CheckOutcome::Unknown(combined.trim().to_string()))
 }
 
-fn detect_default_solver() -> String {
-    for candidate in [
-        "rIC3",
-        "pono",
-        "D:\\Athif\\tools\\oss-cad-suite\\bin\\pono.exe",
-        "btormc",
-        "D:\\Athif\\tools\\oss-cad-suite\\bin\\btormc.exe",
-    ] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-        if Command::new(candidate).arg("--help").output().is_ok() {
-            return candidate.to_string();
+pub fn detect_default_solver() -> Option<String> {
+    if let Ok(env_solver) = std::env::var("ZORN_SOLVER") {
+        let trimmed = env_solver.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
-    "rIC3".to_string()
+
+    let mut candidates: Vec<String> =
+        vec!["rIC3".to_string(), "pono".to_string(), "btormc".to_string()];
+    if let Ok(oss_root) = std::env::var("OSS_CAD_SUITE") {
+        let bin_dir = Path::new(oss_root.trim()).join("bin");
+        for name in ["pono.exe", "pono", "btormc.exe", "btormc"] {
+            let p = bin_dir.join(name);
+            if p.exists() {
+                candidates.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    for candidate in candidates {
+        if Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+        if Command::new(&candidate).arg("--help").output().is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn decode_btor2_witness(

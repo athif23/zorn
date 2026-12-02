@@ -161,6 +161,7 @@ pub struct NativeOptions {
     pub enable_por: bool,
     pub force_por: bool,
     pub check_liveness: bool,
+    pub check_deadlock: bool,
     pub low_mem: bool,
     pub max_states: usize,
     pub swarm_steps: usize,
@@ -177,6 +178,7 @@ impl Default for NativeOptions {
             enable_por: true,
             force_por: false,
             check_liveness: true,
+            check_deadlock: true,
             low_mem: false,
             max_states: 2_000_000,
             swarm_steps: 200,
@@ -848,8 +850,11 @@ impl<'a> NativeEngine<'a> {
         let total_states = AtomicUsize::new(curr_level.len());
         let total_transitions = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
-        let violation: Mutex<Option<(String, S, usize, S)>> = Mutex::new(None);
+        #[allow(clippy::type_complexity)]
+        let violation: Mutex<Option<(String, S, Option<(usize, S)>)>> = Mutex::new(None);
         let workers = opts.workers.max(1);
+        let check_deadlock = opts.check_deadlock;
+        let mut depth: usize = 0;
 
         while !curr_level.is_empty() && !stop_flag.load(Ordering::Relaxed) {
             let level_len = curr_level.len();
@@ -888,11 +893,13 @@ impl<'a> NativeEngine<'a> {
                             }
                             let curr_slice = curr.as_slice();
                             let (cand_a, cand_b) = self.candidate_actions(curr_slice);
+                            let mut had_enabled = false;
 
                             for &a_idx in cand_a.iter().chain(cand_b.iter()) {
                                 if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
                                     continue;
                                 }
+                                had_enabled = true;
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                 local_trans += 1;
 
@@ -903,7 +910,8 @@ impl<'a> NativeEngine<'a> {
                                 ) {
                                     let mut guard = violation_ref.lock().unwrap();
                                     if guard.is_none() {
-                                        *guard = Some((violated, curr.clone(), a_idx, next));
+                                        *guard =
+                                            Some((violated, curr.clone(), Some((a_idx, next))));
                                     }
                                     stop_ref.store(true, Ordering::Relaxed);
                                     break;
@@ -912,6 +920,15 @@ impl<'a> NativeEngine<'a> {
                                 let fp = fp128_words(next.as_slice());
                                 let shard_id = (fp.0 as usize) & (NUM_SHARDS - 1);
                                 shard_batches[shard_id].push((fp, next));
+                            }
+
+                            if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
+                                let mut guard = violation_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(("DEADLOCK".to_string(), curr.clone(), None));
+                                }
+                                stop_ref.store(true, Ordering::Relaxed);
+                                break;
                             }
 
                             if (offset & 63) == 63 {
@@ -943,16 +960,15 @@ impl<'a> NativeEngine<'a> {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
-            if let Some((violated, curr, a_idx, next)) = violation.lock().unwrap().take() {
+            if let Some((violated, curr, last_step)) = violation.lock().unwrap().take() {
+                // Free the fingerprint shards before running trace recovery so peak RAM stays bounded.
+                drop(curr_level);
+                drop(next_chunks);
+                drop(shards);
+                let trace = self.recover_shortest_trace(&curr, depth, last_step);
                 return NativeOutcome::Unsafe {
                     violated_property: violated,
-                    trace: vec![
-                        (None, self.decode_state(curr.as_slice())),
-                        (
-                            Some(self.sys.actions[a_idx].name.clone()),
-                            self.decode_state(next.as_slice()),
-                        ),
-                    ],
+                    trace,
                     stats: NativeStats {
                         states_explored: total_states.load(Ordering::Relaxed),
                         transitions_fired: total_transitions.load(Ordering::Relaxed),
@@ -972,6 +988,7 @@ impl<'a> NativeEngine<'a> {
                 next_level.append(&mut chunk);
             }
             curr_level = next_level;
+            depth += 1;
         }
 
         let explored = total_states.load(Ordering::Relaxed);
@@ -1041,8 +1058,10 @@ impl<'a> NativeEngine<'a> {
         let mut adj_targets: Vec<u32> = Vec::new();
         let mut total_transitions = 0usize;
         let stop_flag = AtomicBool::new(false);
-        let violation: Mutex<Option<(String, u32, usize, S)>> = Mutex::new(None);
+        #[allow(clippy::type_complexity)]
+        let violation: Mutex<Option<(String, u32, Option<(usize, S)>)>> = Mutex::new(None);
         let workers = opts.workers.max(1);
+        let check_deadlock = opts.check_deadlock;
         let mut hit_limit = false;
 
         while !curr_ids.is_empty() && !stop_flag.load(Ordering::Relaxed) {
@@ -1055,8 +1074,9 @@ impl<'a> NativeEngine<'a> {
             let chunk_size = level_len.div_ceil(active_workers);
 
             // Phase 1 (Parallel): expand every state in `curr_ids`, checking safety + action props.
-            // Returns per-state successor lists `(u_id, Vec<next_state>)`.
-            let expanded_chunks: Vec<Vec<(u32, Vec<S>)>> = std::thread::scope(|scope| {
+            // Returns per-state successor lists `(u_id, Vec<(act_idx, next_state)>)`.
+            #[allow(clippy::type_complexity)]
+            let expanded_chunks: Vec<Vec<(u32, Vec<(u16, S)>)>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(active_workers);
                 let states_ref = &all_states;
                 let stop_ref = &stop_flag;
@@ -1093,12 +1113,23 @@ impl<'a> NativeEngine<'a> {
                                 ) {
                                     let mut guard = violation_ref.lock().unwrap();
                                     if guard.is_none() {
-                                        *guard = Some((violated, u_id, a_idx, next));
+                                        *guard = Some((violated, u_id, Some((a_idx, next))));
                                     }
                                     stop_ref.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                succs.push(next);
+                                succs.push((a_idx as u16, next));
+                            }
+                            if check_deadlock
+                                && succs.is_empty()
+                                && !stop_ref.load(Ordering::Relaxed)
+                            {
+                                let mut guard = violation_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(("DEADLOCK".to_string(), u_id, None));
+                                }
+                                stop_ref.store(true, Ordering::Relaxed);
+                                break;
                             }
                             out.push((u_id, succs));
                         }
@@ -1108,12 +1139,11 @@ impl<'a> NativeEngine<'a> {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
-            if let Some((violated, u_id, a_idx, next)) = violation.lock().unwrap().take() {
+            if let Some((violated, u_id, step_opt)) = violation.lock().unwrap().take() {
                 return self.build_single_unsafe(
                     violated,
                     u_id as usize,
-                    a_idx,
-                    next,
+                    step_opt,
                     &all_states,
                     &parents,
                     all_states.len(),
@@ -1132,7 +1162,7 @@ impl<'a> NativeEngine<'a> {
                 for (u_id, succs) in chunk {
                     debug_assert_eq!(adj_offsets.len(), u_id as usize);
                     adj_offsets.push(adj_targets.len() as u32);
-                    for next in succs {
+                    for (act_id, next) in succs {
                         total_transitions += 1;
                         let s_idx = (hash_words(next.as_slice()) as usize) & (NUM_SHARDS - 1);
                         let mut map = shards[s_idx].lock().unwrap();
@@ -1146,7 +1176,7 @@ impl<'a> NativeEngine<'a> {
                             let new_id = all_states.len() as u32;
                             map.insert(next.clone(), new_id);
                             all_states.push(next);
-                            parents.push((u_id, u16::MAX));
+                            parents.push((u_id, act_id));
                             next_ids.push(new_id);
                             new_id
                         };
@@ -1303,8 +1333,7 @@ impl<'a> NativeEngine<'a> {
                     let any_wf_enabled =
                         (0..self.wf_groups.len()).any(|k| self.wf_enabled_at(k, st));
                     if !any_wf_enabled {
-                        let trace =
-                            reconstruct_lasso_prefix(u, all_states, parents, "stuttering forever");
+                        let trace = self.reconstruct_liveness_stutter(u, all_states, parents);
                         return Some((lp.name.clone(), trace));
                     }
                 }
@@ -1410,11 +1439,13 @@ impl<'a> NativeEngine<'a> {
                                         }
                                     }
                                     if all_wf_satisfied {
-                                        let trace = reconstruct_lasso_prefix(
-                                            scc[0],
+                                        let trace = self.reconstruct_liveness_lasso(
+                                            &scc,
+                                            &scc_set,
                                             all_states,
+                                            adj_offsets,
+                                            adj_targets,
                                             parents,
-                                            "fair cycle in ~Q",
                                         );
                                         return Some((lp.name.clone(), trace));
                                     }
@@ -1563,6 +1594,20 @@ impl<'a> NativeEngine<'a> {
                         enabled_mask[a_idx] = true;
                     }
                 }
+                if opts.check_deadlock && enabled.is_empty() {
+                    return self.build_single_unsafe(
+                        "DEADLOCK".to_string(),
+                        curr_idx,
+                        None,
+                        &states,
+                        &parents,
+                        visited.len(),
+                        transitions_fired,
+                        por_reductions,
+                        t0,
+                        mode_label,
+                    );
+                }
                 let ample =
                     self.compute_ample_set(&curr, &enabled, &enabled_mask, &visited, &empty_inputs);
                 let slice_to_fire: &[usize] = match ample.as_ref() {
@@ -1581,8 +1626,7 @@ impl<'a> NativeEngine<'a> {
                         return self.build_single_unsafe(
                             violated,
                             curr_idx,
-                            a_idx,
-                            next,
+                            Some((a_idx, next)),
                             &states,
                             &parents,
                             visited.len(),
@@ -1602,10 +1646,12 @@ impl<'a> NativeEngine<'a> {
                     }
                 }
             } else {
+                let mut had_enabled = false;
                 for &a_idx in cand_a.iter().chain(cand_b.iter()) {
                     if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
                         continue;
                     }
+                    had_enabled = true;
                     let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
                     transitions_fired += 1;
                     if let Some(violated) =
@@ -1614,8 +1660,7 @@ impl<'a> NativeEngine<'a> {
                         return self.build_single_unsafe(
                             violated,
                             curr_idx,
-                            a_idx,
-                            next,
+                            Some((a_idx, next)),
                             &states,
                             &parents,
                             visited.len(),
@@ -1633,6 +1678,20 @@ impl<'a> NativeEngine<'a> {
                         states.push(next);
                         parents.push((curr_idx as u32, a_idx as u16));
                     }
+                }
+                if opts.check_deadlock && !had_enabled {
+                    return self.build_single_unsafe(
+                        "DEADLOCK".to_string(),
+                        curr_idx,
+                        None,
+                        &states,
+                        &parents,
+                        visited.len(),
+                        transitions_fired,
+                        por_reductions,
+                        t0,
+                        mode_label,
+                    );
                 }
             }
 
@@ -1662,8 +1721,7 @@ impl<'a> NativeEngine<'a> {
         &self,
         violated: String,
         curr_idx: usize,
-        a_idx: usize,
-        next: S,
+        last_step: Option<(usize, S)>,
         states: &[S],
         parents: &[(u32, u16)],
         states_explored: usize,
@@ -1672,8 +1730,10 @@ impl<'a> NativeEngine<'a> {
         t0: Instant,
         mode: &'static str,
     ) -> NativeOutcome {
-        let mut chain: Vec<(Option<String>, S)> =
-            vec![(Some(self.sys.actions[a_idx].name.clone()), next)];
+        let mut chain: Vec<(Option<String>, S)> = match last_step {
+            Some((a_idx, next)) => vec![(Some(self.sys.actions[a_idx].name.clone()), next)],
+            None => Vec::new(),
+        };
         let mut p = curr_idx as u32;
         while p != u32::MAX {
             let (prev_p, prev_act) = parents[p as usize];
@@ -1743,8 +1803,10 @@ impl<'a> NativeEngine<'a> {
         let total_states = AtomicUsize::new(init_count);
         let total_transitions = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
-        let violation: Mutex<Option<(String, usize, usize, S)>> = Mutex::new(None);
+        #[allow(clippy::type_complexity)]
+        let violation: Mutex<Option<(String, usize, Option<(usize, S)>)>> = Mutex::new(None);
         let workers = opts.workers.max(1);
+        let check_deadlock = opts.check_deadlock;
 
         loop {
             let curr_level = levels.last().unwrap();
@@ -1789,11 +1851,13 @@ impl<'a> NativeEngine<'a> {
                             let curr_idx = (start + offset) as u32;
                             let curr_slice = curr.as_slice();
                             let (cand_a, cand_b) = self.candidate_actions(curr_slice);
+                            let mut had_enabled = false;
 
                             for &a_idx in cand_a.iter().chain(cand_b.iter()) {
                                 if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
                                     continue;
                                 }
+                                had_enabled = true;
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                 local_trans += 1;
 
@@ -1804,7 +1868,11 @@ impl<'a> NativeEngine<'a> {
                                 ) {
                                     let mut guard = violation_ref.lock().unwrap();
                                     if guard.is_none() {
-                                        *guard = Some((violated, curr_idx as usize, a_idx, next));
+                                        *guard = Some((
+                                            violated,
+                                            curr_idx as usize,
+                                            Some((a_idx, next)),
+                                        ));
                                     }
                                     stop_ref.store(true, Ordering::Relaxed);
                                     break;
@@ -1813,6 +1881,16 @@ impl<'a> NativeEngine<'a> {
                                 let shard_id =
                                     (hash_words(next.as_slice()) as usize) & (NUM_SHARDS - 1);
                                 shard_batches[shard_id].push((next, curr_idx, a_idx as u16));
+                            }
+
+                            if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
+                                let mut guard = violation_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard =
+                                        Some(("DEADLOCK".to_string(), curr_idx as usize, None));
+                                }
+                                stop_ref.store(true, Ordering::Relaxed);
+                                break;
                             }
 
                             if (offset & 63) == 63 {
@@ -1845,9 +1923,13 @@ impl<'a> NativeEngine<'a> {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
-            if let Some((violated, curr_idx, a_idx, next)) = violation.lock().unwrap().take() {
-                let mut chain: Vec<(Option<String>, S)> =
-                    vec![(Some(self.sys.actions[a_idx].name.clone()), next)];
+            if let Some((violated, curr_idx, last_step)) = violation.lock().unwrap().take() {
+                let mut chain: Vec<(Option<String>, S)> = match last_step {
+                    Some((a_idx, next)) => {
+                        vec![(Some(self.sys.actions[a_idx].name.clone()), next)]
+                    }
+                    None => Vec::new(),
+                };
                 let mut d = levels.len();
                 let mut idx = curr_idx;
                 while d > 0 {
@@ -1995,30 +2077,289 @@ impl<'a> NativeEngine<'a> {
     }
 }
 
-fn reconstruct_lasso_prefix<S: StateWords>(
-    target: u32,
-    all_states: &[S],
-    parents: &[(u32, u16)],
-    tail_label: &str,
-) -> Vec<(Option<String>, S)> {
-    let mut chain: Vec<(Option<String>, S)> = Vec::new();
-    let mut p = target;
-    let mut first = true;
-    while p != u32::MAX {
-        let lbl = if first {
-            first = false;
-            Some(tail_label.to_string())
-        } else {
-            Some("step".to_string())
+impl<'a> NativeEngine<'a> {
+    /// Recover the shortest counterexample trace from `Init` to `target` (at BFS depth `max_depth`)
+    /// after a `--low-mem` run discovers a safety or deadlock violation.
+    fn recover_shortest_trace<S: StateWords>(
+        &self,
+        target: &S,
+        max_depth: usize,
+        last_step: Option<(usize, S)>,
+    ) -> Vec<TraceStep> {
+        const RECOVERY_CAP: usize = 2_000_000;
+        let empty_inputs: [u64; 0] = [];
+        let inits: Vec<S> = self.build_init_states();
+
+        let mut visited: FxHashSet<S> = FxHashSet::with_hasher(FxBuildHasher::default());
+        let mut levels: Vec<Vec<(S, u32, u16)>> = Vec::new();
+        let mut init_level = Vec::new();
+        for init in inits {
+            if &init == target {
+                let mut trace = vec![(None, self.decode_state(init.as_slice()))];
+                if let Some((a_idx, next)) = last_step {
+                    trace.push((
+                        Some(self.sys.actions[a_idx].name.clone()),
+                        self.decode_state(next.as_slice()),
+                    ));
+                }
+                return trace;
+            }
+            if visited.insert(init.clone()) {
+                init_level.push((init, u32::MAX, u16::MAX));
+            }
+        }
+        levels.push(init_level);
+
+        for _d in 0..max_depth {
+            let curr_level = levels.last().unwrap();
+            let mut next_level = Vec::new();
+            let mut found_at: Option<(usize, usize)> = None;
+
+            'outer: for (curr_idx, (curr, _, _)) in curr_level.iter().enumerate() {
+                let curr_slice = curr.as_slice();
+                let (cand_a, cand_b) = self.candidate_actions(curr_slice);
+                for &a_idx in cand_a.iter().chain(cand_b.iter()) {
+                    if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
+                        continue;
+                    }
+                    let next = self.apply_action_into(curr, a_idx, &empty_inputs);
+                    if &next == target {
+                        next_level.push((next, curr_idx as u32, a_idx as u16));
+                        found_at = Some((levels.len(), next_level.len() - 1));
+                        break 'outer;
+                    }
+                    if visited.len() < RECOVERY_CAP && visited.insert(next.clone()) {
+                        next_level.push((next, curr_idx as u32, a_idx as u16));
+                    }
+                }
+            }
+
+            levels.push(next_level);
+            if let Some((mut lv, mut idx)) = found_at {
+                let mut chain: Vec<(Option<String>, S)> = match last_step {
+                    Some((a_idx, next)) => {
+                        vec![(Some(self.sys.actions[a_idx].name.clone()), next)]
+                    }
+                    None => Vec::new(),
+                };
+                loop {
+                    let (ref st, parent_idx, act_id) = levels[lv][idx];
+                    let act_name = if act_id == u16::MAX {
+                        None
+                    } else {
+                        Some(self.sys.actions[act_id as usize].name.clone())
+                    };
+                    chain.push((act_name, st.clone()));
+                    if lv == 0 {
+                        break;
+                    }
+                    lv -= 1;
+                    idx = parent_idx as usize;
+                }
+                chain.reverse();
+                return chain
+                    .into_iter()
+                    .map(|(act, st)| (act, self.decode_state(st.as_slice())))
+                    .collect();
+            }
+            if visited.len() >= RECOVERY_CAP || levels.last().unwrap().is_empty() {
+                break;
+            }
+        }
+
+        // Fallback if the level width exceeded RECOVERY_CAP before reaching target.
+        let mut fallback = vec![(
+            Some("state (prefix omitted: recovery cap reached)".to_string()),
+            self.decode_state(target.as_slice()),
+        )];
+        if let Some((a_idx, next)) = last_step {
+            fallback.push((
+                Some(self.sys.actions[a_idx].name.clone()),
+                self.decode_state(next.as_slice()),
+            ));
+        }
+        fallback
+    }
+
+    fn find_transition_action_name<S: StateWords>(&self, from: &S, to: &S) -> String {
+        let empty_inputs: [u64; 0] = [];
+        let from_slice = from.as_slice();
+        let (cand_a, cand_b) = self.candidate_actions(from_slice);
+        for &a_idx in cand_a.iter().chain(cand_b.iter()) {
+            if self.is_action_enabled(a_idx, from_slice, &empty_inputs) {
+                let next = self.apply_action_into(from, a_idx, &empty_inputs);
+                if &next == to {
+                    return self.sys.actions[a_idx].name.clone();
+                }
+            }
+        }
+        "step".to_string()
+    }
+
+    fn reconstruct_prefix_with_actions<S: StateWords>(
+        &self,
+        target: u32,
+        all_states: &[S],
+        parents: &[(u32, u16)],
+    ) -> Vec<(Option<String>, S)> {
+        let mut chain: Vec<(Option<String>, S)> = Vec::new();
+        let mut p = target;
+        while p != u32::MAX {
+            let (prev_p, prev_act) = parents[p as usize];
+            let lbl = if prev_p == u32::MAX {
+                None
+            } else if prev_act != u16::MAX {
+                Some(self.sys.actions[prev_act as usize].name.clone())
+            } else {
+                Some(self.find_transition_action_name(
+                    &all_states[prev_p as usize],
+                    &all_states[p as usize],
+                ))
+            };
+            chain.push((lbl, all_states[p as usize].clone()));
+            p = prev_p;
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn reconstruct_liveness_stutter<S: StateWords>(
+        &self,
+        u: u32,
+        all_states: &[S],
+        parents: &[(u32, u16)],
+    ) -> Vec<(Option<String>, S)> {
+        let mut chain = self.reconstruct_prefix_with_actions(u, all_states, parents);
+        let loop_state = chain.len().saturating_sub(1);
+        chain.push((
+            Some(format!(
+                "Stuttering forever (loops back to State {})",
+                loop_state
+            )),
+            all_states[u as usize].clone(),
+        ));
+        chain
+    }
+
+    fn reconstruct_liveness_lasso<S: StateWords>(
+        &self,
+        scc: &[u32],
+        scc_set: &FxHashSet<u32>,
+        all_states: &[S],
+        adj_offsets: &[u32],
+        adj_targets: &[u32],
+        parents: &[(u32, u16)],
+    ) -> Vec<(Option<String>, S)> {
+        // Pick the earliest-discovered node in the SCC as the lasso entry point (shortest prefix).
+        let start_u = *scc.iter().min().unwrap_or(&scc[0]);
+        let mut chain = self.reconstruct_prefix_with_actions(start_u, all_states, parents);
+        let loop_start = chain.len().saturating_sub(1);
+
+        // Shortest-path helper restricted strictly to vertices inside `scc_set`.
+        let shortest_in_scc = |src: u32, dst: u32| -> Vec<u32> {
+            if src == dst {
+                return Vec::new();
+            }
+            let mut q = VecDeque::new();
+            let mut prev: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher::default());
+            prev.insert(src, u32::MAX);
+            q.push_back(src);
+            while let Some(curr) = q.pop_front() {
+                let s = adj_offsets[curr as usize] as usize;
+                let e = adj_offsets[curr as usize + 1] as usize;
+                for &nb in &adj_targets[s..e] {
+                    if nb != curr && scc_set.contains(&nb) && !prev.contains_key(&nb) {
+                        prev.insert(nb, curr);
+                        if nb == dst {
+                            let mut path = Vec::new();
+                            let mut cur = dst;
+                            while cur != src {
+                                path.push(cur);
+                                cur = prev[&cur];
+                            }
+                            path.reverse();
+                            return path;
+                        }
+                        q.push_back(nb);
+                    }
+                }
+            }
+            Vec::new()
         };
-        chain.push((lbl, all_states[p as usize].clone()));
-        p = parents[p as usize].0;
+
+        // Build a concrete closed walk inside the SCC that visits a witness for every WF_k group.
+        let mut cycle_nodes: Vec<u32> = Vec::new();
+        let mut cur = start_u;
+
+        for wf_idx in 0..self.wf_groups.len() {
+            if let Some(&dis_u) = scc
+                .iter()
+                .find(|&&u| !self.wf_enabled_at(wf_idx, &all_states[u as usize]))
+            {
+                let leg = shortest_in_scc(cur, dis_u);
+                if let Some(&last) = leg.last() {
+                    cycle_nodes.extend(leg);
+                    cur = last;
+                }
+                continue;
+            }
+            'find_edge: for &u in scc {
+                let s = adj_offsets[u as usize] as usize;
+                let e = adj_offsets[u as usize + 1] as usize;
+                for &v in &adj_targets[s..e] {
+                    if v != u
+                        && scc_set.contains(&v)
+                        && self.wf_taken_by_edge(
+                            wf_idx,
+                            &all_states[u as usize],
+                            &all_states[v as usize],
+                        )
+                    {
+                        let leg = shortest_in_scc(cur, u);
+                        cycle_nodes.extend(leg);
+                        cycle_nodes.push(v);
+                        cur = v;
+                        break 'find_edge;
+                    }
+                }
+            }
+        }
+
+        // Ensure the cycle has at least one non-trivial step even when there are no WF groups.
+        if cycle_nodes.is_empty() {
+            let s = adj_offsets[start_u as usize] as usize;
+            let e = adj_offsets[start_u as usize + 1] as usize;
+            if let Some(&nb) = adj_targets[s..e]
+                .iter()
+                .find(|&&v| v != start_u && scc_set.contains(&v))
+            {
+                cycle_nodes.push(nb);
+                cur = nb;
+            }
+        }
+
+        // Close the loop back to `start_u`.
+        if cur != start_u {
+            cycle_nodes.extend(shortest_in_scc(cur, start_u));
+        }
+
+        let total_cycle_steps = cycle_nodes.len();
+        let mut prev_node = start_u;
+        for (i, &node) in cycle_nodes.iter().enumerate() {
+            let act_name = self.find_transition_action_name(
+                &all_states[prev_node as usize],
+                &all_states[node as usize],
+            );
+            let label = if i + 1 == total_cycle_steps && node == start_u {
+                format!("{} -> loops back to State {}", act_name, loop_start)
+            } else {
+                act_name
+            };
+            chain.push((Some(label), all_states[node as usize].clone()));
+            prev_node = node;
+        }
+        chain
     }
-    chain.reverse();
-    if let Some((lbl, _)) = chain.first_mut() {
-        *lbl = None;
-    }
-    chain
 }
 
 fn compile_action(act: &FlatAction, code: &mut Vec<Inst>) -> CompiledAction {

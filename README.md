@@ -25,7 +25,7 @@ cargo build --release
 ### CLI Usage
 
 ```text
-zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3] [-workers N|auto] [--low-mem] [--no-liveness] [--no-por|--force-por] [--max-states N] [--int-width B] [--solver <bin>] [-deadlock]
+zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3|auto] [-workers N|auto] [--low-mem] [--no-liveness] [--no-deadlock|-deadlock] [--no-por|--force-por] [--max-states N] [--int-width B] [--solver <bin>]
 zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 ```
 

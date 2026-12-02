@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 pub use btor2::{emit_btor2, Btor2Output};
-pub use driver::{decode_btor2_witness, run_solver, CheckOutcome};
+pub use driver::{decode_btor2_witness, detect_default_solver, run_solver, CheckOutcome};
 pub use engine::{NativeEngine, NativeOptions, NativeOutcome, NativeStats};
 pub use frontend::{parse_config, parse_module};
 pub use ir::{lower_to_flat_ir, FlatSystem, LowerOptions};

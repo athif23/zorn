@@ -2,11 +2,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Instant;
 
 use zorn::{
-    compile_files, run_solver, CheckOutcome, LowerOptions, NativeEngine, NativeOptions,
-    NativeOutcome,
+    compile_files, detect_default_solver, run_solver, CheckOutcome, LowerOptions, NativeEngine,
+    NativeOptions, NativeOutcome,
 };
 
 fn print_usage() {
@@ -20,25 +22,22 @@ fn print_usage() {
     eprintln!("  zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]");
     eprintln!();
     eprintln!("Options:");
-    eprintln!("  -config, --config <file>    Path to .cfg file (defaults to <spec>.cfg)");
-    eprintln!("  --engine <native|ic3>       Verification backend (default: native)");
+    eprintln!("  -config, --config <file>     Path to .cfg file (defaults to <spec>.cfg)");
+    eprintln!("  --engine <native|ic3|auto>   Verification backend (default: native)");
     eprintln!("  -workers, --workers <N|auto> Worker threads for parallel BFS (default: 1)");
-    eprintln!("  --low-mem                   128-bit fingerprint-only BFS (~3x-4x less RAM)");
-    eprintln!("  --no-liveness               Skip temporal liveness checks (-lncheck off)");
-    eprintln!("  --no-por | --force-por      Disable or force Stubborn-Set POR");
-    eprintln!("  --max-states <N>            Maximum states to explore in native BFS");
-    eprintln!("  --int-width <B>             Bit-width for integer variables (default: 64)");
-    eprintln!(
-        "  --solver <bin>              External BTOR2 solver for --engine ic3 (default: auto)"
-    );
-    eprintln!("  -deadlock                   Accepted for TLC compatibility");
-    eprintln!("  -h, --help                  Show this help message");
-    eprintln!("  -V, --version               Show version");
+    eprintln!("  --low-mem                    128-bit fingerprint-only BFS (~3x-4x less RAM)");
+    eprintln!("  --no-liveness                Skip temporal liveness checks (-lncheck off)");
+    eprintln!("  -deadlock, --no-deadlock     Disable deadlock checking");
+    eprintln!("  --no-por | --force-por       Disable or force Stubborn-Set POR");
+    eprintln!("  --max-states <N>             Maximum states to explore in native BFS");
+    eprintln!("  --int-width <B>              Bit-width for integer variables (default: 64)");
+    eprintln!("  --solver <bin>               External BTOR2 solver for ic3/auto (default: auto)");
+    eprintln!("  -h, --help                   Show this help message");
+    eprintln!("  -V, --version                Show version");
 }
 
 fn print_compile_error(err: &str, tla_path: &Path, cfg_path: &Path) {
     eprintln!("Compile error: {}", err);
-    // Extract trailing "at <line>:<col>" if present and display source caret.
     if let Some(idx) = err.rfind(" at ") {
         let loc = &err[idx + 4..];
         let mut parts = loc.split(':');
@@ -83,6 +82,114 @@ fn parse_workers(raw: &str) -> usize {
             eprintln!("Error: invalid --workers '{}'", raw);
             process::exit(1);
         })
+    }
+}
+
+fn report_native_outcome(outcome: NativeOutcome) -> i32 {
+    match outcome {
+        NativeOutcome::ExhaustiveSafe(stats) => {
+            let rate = if stats.elapsed_ms > 0.0 {
+                (stats.transitions_fired as f64 / (stats.elapsed_ms / 1000.0)) / 1_000_000.0
+            } else {
+                0.0
+            };
+            if stats.liveness_checked > 0 {
+                println!(
+                    "[zorn] SAFE (exhaustive {}) in {:.2} ms (liveness: {:.2} ms, {} props) | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
+                    stats.mode,
+                    stats.elapsed_ms,
+                    stats.liveness_ms,
+                    stats.liveness_checked,
+                    stats.states_explored,
+                    stats.transitions_fired,
+                    rate,
+                    stats.por_reductions
+                );
+            } else {
+                println!(
+                    "[zorn] SAFE (exhaustive {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
+                    stats.mode,
+                    stats.elapsed_ms,
+                    stats.states_explored,
+                    stats.transitions_fired,
+                    rate,
+                    stats.por_reductions
+                );
+            }
+            0
+        }
+        NativeOutcome::BoundedSafe(stats) => {
+            let rate = if stats.elapsed_ms > 0.0 {
+                (stats.transitions_fired as f64 / (stats.elapsed_ms / 1000.0)) / 1_000_000.0
+            } else {
+                0.0
+            };
+            println!(
+                "[zorn] NO BUG FOUND (bounded {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | tip: use --engine ic3 for unbounded proof",
+                stats.mode,
+                stats.elapsed_ms,
+                stats.states_explored,
+                stats.transitions_fired,
+                rate
+            );
+            0
+        }
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            stats,
+        } => {
+            println!(
+                "[zorn] UNSAFE: violated {} (found via {} in {:.2} ms after {} transitions)",
+                violated_property, stats.mode, stats.elapsed_ms, stats.transitions_fired
+            );
+            for (step, (act, vars)) in trace.iter().enumerate() {
+                match act {
+                    Some(name) => println!("--- State {} (via {}) ---", step, name),
+                    None => println!("--- State {} (Init) ---", step),
+                }
+                for (k, v) in vars {
+                    println!("  {} = {}", k, v);
+                }
+            }
+            2
+        }
+    }
+}
+
+fn report_ic3_outcome(solver_bin: &str, elapsed_ms: f64, res: Result<CheckOutcome, String>) -> i32 {
+    match res {
+        Ok(CheckOutcome::Safe) => {
+            println!(
+                "[zorn] SAFE (proven by '{}' in {:.2} ms)",
+                solver_bin, elapsed_ms
+            );
+            0
+        }
+        Ok(CheckOutcome::Unsafe { trace }) => {
+            println!(
+                "[zorn] UNSAFE (counterexample found by '{}' in {:.2} ms)",
+                solver_bin, elapsed_ms
+            );
+            for (step, frame) in trace.iter().enumerate() {
+                println!("--- State {} ---", step);
+                for (k, v) in frame {
+                    println!("  {} = {}", k, v);
+                }
+            }
+            2
+        }
+        Ok(CheckOutcome::Unknown(msg)) => {
+            eprintln!(
+                "[zorn] Solver '{}' returned unknown output:\n{}",
+                solver_bin, msg
+            );
+            3
+        }
+        Err(e) => {
+            eprintln!("[zorn] {}", e);
+            1
+        }
     }
 }
 
@@ -145,7 +252,7 @@ fn main() {
             "--engine" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("Error: missing engine after --engine (native|ic3)");
+                    eprintln!("Error: missing engine after --engine (native|ic3|auto)");
                     process::exit(1);
                 }
                 engine_mode = args[i].clone();
@@ -170,8 +277,8 @@ fn main() {
                     native_opts.check_liveness = false;
                 }
             }
-            "-deadlock" => {
-                // Accepted for TLC CLI compatibility.
+            "-deadlock" | "--no-deadlock" => {
+                native_opts.check_deadlock = false;
             }
             "--low-mem" => {
                 native_opts.low_mem = true;
@@ -304,74 +411,9 @@ fn main() {
         "check" => match engine_mode.as_str() {
             "native" => {
                 let engine = NativeEngine::new(&flat);
-                match engine.check(&native_opts) {
-                    NativeOutcome::ExhaustiveSafe(stats) => {
-                        let rate = if stats.elapsed_ms > 0.0 {
-                            (stats.transitions_fired as f64 / (stats.elapsed_ms / 1000.0))
-                                / 1_000_000.0
-                        } else {
-                            0.0
-                        };
-                        if stats.liveness_checked > 0 {
-                            println!(
-                                "[zorn] SAFE (exhaustive {}) in {:.2} ms (liveness: {:.2} ms, {} props) | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
-                                stats.mode,
-                                stats.elapsed_ms,
-                                stats.liveness_ms,
-                                stats.liveness_checked,
-                                stats.states_explored,
-                                stats.transitions_fired,
-                                rate,
-                                stats.por_reductions
-                            );
-                        } else {
-                            println!(
-                                "[zorn] SAFE (exhaustive {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | {} POR cuts",
-                                stats.mode,
-                                stats.elapsed_ms,
-                                stats.states_explored,
-                                stats.transitions_fired,
-                                rate,
-                                stats.por_reductions
-                            );
-                        }
-                    }
-                    NativeOutcome::BoundedSafe(stats) => {
-                        let rate = if stats.elapsed_ms > 0.0 {
-                            (stats.transitions_fired as f64 / (stats.elapsed_ms / 1000.0))
-                                / 1_000_000.0
-                        } else {
-                            0.0
-                        };
-                        println!(
-                            "[zorn] NO BUG FOUND (bounded {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | tip: use --engine ic3 for unbounded proof",
-                            stats.mode,
-                            stats.elapsed_ms,
-                            stats.states_explored,
-                            stats.transitions_fired,
-                            rate
-                        );
-                    }
-                    NativeOutcome::Unsafe {
-                        violated_property,
-                        trace,
-                        stats,
-                    } => {
-                        println!(
-                            "[zorn] UNSAFE: violated {} (found via {} in {:.2} ms after {} transitions)",
-                            violated_property, stats.mode, stats.elapsed_ms, stats.transitions_fired
-                        );
-                        for (step, (act, vars)) in trace.iter().enumerate() {
-                            match act {
-                                Some(name) => println!("--- State {} (via {}) ---", step, name),
-                                None => println!("--- State {} (Init) ---", step),
-                            }
-                            for (k, v) in vars {
-                                println!("  {} = {}", k, v);
-                            }
-                        }
-                        process::exit(2);
-                    }
+                let code = report_native_outcome(engine.check(&native_opts));
+                if code != 0 {
+                    process::exit(code);
                 }
             }
             "ic3" => {
@@ -381,43 +423,106 @@ fn main() {
                     process::exit(1);
                 }
                 let t1 = Instant::now();
-                match run_solver(&solver_bin, &tmp_path, &btor.state_symbols) {
-                    Ok(CheckOutcome::Safe) => {
-                        println!(
-                            "[zorn] SAFE (proven by '{}' in {:.2} ms)",
-                            solver_bin,
-                            t1.elapsed().as_secs_f64() * 1000.0
-                        );
-                    }
-                    Ok(CheckOutcome::Unsafe { trace }) => {
-                        println!(
-                            "[zorn] UNSAFE (counterexample found by '{}' in {:.2} ms)",
-                            solver_bin,
-                            t1.elapsed().as_secs_f64() * 1000.0
-                        );
-                        for (step, frame) in trace.iter().enumerate() {
-                            println!("--- State {} ---", step);
-                            for (k, v) in frame {
-                                println!("  {} = {}", k, v);
-                            }
-                        }
-                        process::exit(2);
-                    }
-                    Ok(CheckOutcome::Unknown(msg)) => {
-                        eprintln!(
-                            "[zorn] Solver '{}' returned unknown output:\n{}",
-                            solver_bin, msg
-                        );
-                        process::exit(3);
-                    }
-                    Err(e) => {
-                        eprintln!("[zorn] {}", e);
-                        process::exit(1);
-                    }
+                let res = run_solver(&solver_bin, &tmp_path, &btor.state_symbols);
+                let code =
+                    report_ic3_outcome(&solver_bin, t1.elapsed().as_secs_f64() * 1000.0, res);
+                if code != 0 {
+                    process::exit(code);
                 }
             }
+            "auto" => {
+                // Use portfolio mode (Native + IC3 racing in parallel) only when a BTOR2 solver
+                // is installed and the spec is pure safety (BTOR2 checks state invariants).
+                let resolved_solver = if solver_bin == "auto" {
+                    detect_default_solver()
+                } else {
+                    Some(solver_bin.clone())
+                };
+                let can_use_ic3 = resolved_solver.is_some()
+                    && flat.action_properties.is_empty()
+                    && flat.liveness_properties.is_empty()
+                    && (!native_opts.check_deadlock || !flat.inputs.is_empty());
+
+                if !can_use_ic3 {
+                    let engine = NativeEngine::new(&flat);
+                    let code = report_native_outcome(engine.check(&native_opts));
+                    if code != 0 {
+                        process::exit(code);
+                    }
+                    return;
+                }
+
+                let solver_name = resolved_solver.unwrap();
+                let tmp_path = env::temp_dir().join(format!("{}.btor2", flat.module_name));
+                if let Err(e) = fs::write(&tmp_path, &btor.text) {
+                    eprintln!("Failed to write temp BTOR2 '{}': {}", tmp_path.display(), e);
+                    process::exit(1);
+                }
+
+                enum PortfolioMsg {
+                    Native(NativeOutcome),
+                    Ic3(f64, Result<CheckOutcome, String>),
+                }
+
+                let (tx, rx) = mpsc::channel::<PortfolioMsg>();
+                let tx_native = tx.clone();
+                let btor_symbols = btor.state_symbols.clone();
+                let solver_clone = solver_name.clone();
+                let tmp_clone = tmp_path.clone();
+
+                let ic3_handle = thread::spawn(move || {
+                    let t1 = Instant::now();
+                    let res = run_solver(&solver_clone, &tmp_clone, &btor_symbols);
+                    let _ = tx.send(PortfolioMsg::Ic3(t1.elapsed().as_secs_f64() * 1000.0, res));
+                });
+
+                thread::scope(|scope| {
+                    let flat_ref = &flat;
+                    let opts_copy = native_opts.clone();
+                    scope.spawn(move || {
+                        let engine = NativeEngine::new(flat_ref);
+                        let outcome = engine.check(&opts_copy);
+                        let _ = tx_native.send(PortfolioMsg::Native(outcome));
+                    });
+
+                    let mut bounded_native: Option<NativeOutcome> = None;
+                    let mut received = 0;
+                    while received < 2 {
+                        let Ok(msg) = rx.recv() else { break };
+                        received += 1;
+                        match msg {
+                            PortfolioMsg::Native(
+                                out @ (NativeOutcome::ExhaustiveSafe(_)
+                                | NativeOutcome::Unsafe { .. }),
+                            ) => {
+                                let code = report_native_outcome(out);
+                                process::exit(code);
+                            }
+                            PortfolioMsg::Native(bounded @ NativeOutcome::BoundedSafe(_)) => {
+                                bounded_native = Some(bounded);
+                            }
+                            PortfolioMsg::Ic3(
+                                ms,
+                                Ok(out @ (CheckOutcome::Safe | CheckOutcome::Unsafe { .. })),
+                            ) => {
+                                let code = report_ic3_outcome(&solver_name, ms, Ok(out));
+                                process::exit(code);
+                            }
+                            PortfolioMsg::Ic3(_, _) => {}
+                        }
+                    }
+                    if let Some(bounded) = bounded_native {
+                        let code = report_native_outcome(bounded);
+                        process::exit(code);
+                    }
+                });
+                let _ = ic3_handle.join();
+            }
             other => {
-                eprintln!("Unknown engine '{}'. Use 'native' or 'ic3'.", other);
+                eprintln!(
+                    "Unknown engine '{}'. Use 'native', 'ic3', or 'auto'.",
+                    other
+                );
                 process::exit(1);
             }
         },

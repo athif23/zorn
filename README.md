@@ -1,17 +1,20 @@
 # Zorn
 
-**Zorn** is a zero-dependency, cross-platform Rust TLA+ compiler and verification engine designed for fast verification and low memory usage on standard developer laptops.
+**A fast, zero-dependency TLA+ compiler and model checker written in Rust.**
 
-> Zorn verifies statically-shaped standard TLA+ specifications at hardware-native speed and memory, with zero custom syntax (every spec stays 100% valid in TLC), while intentionally leaving dynamically-typed ZF set tricks to TLC.
+Zorn compiles statically-shaped standard TLA+ specifications into a bit-packed **Flat-IR** and verifies them standalone (no Java or TLC required). It adds zero custom syntax so every spec stays 100% valid in TLC, and intentionally rejects dynamically-typed ZF set tricks (such as heterogeneous sets) by design.
 
-Zorn infers fixed-width types and layouts statically from `Init`, `CONSTANTS`, and AST usage, compiles the specification into a bit-packed **Flat-IR**, and drives two backends from the exact same IR:
+## Highlights
 
-1. **Built-in Native Engine (`--engine native`, default):** Runs standalone with zero external tools. Compiles expressions into a flat short-circuiting bytecode VM over inline bit-packed `[u64; W]` states, using guard-variable bucket dispatch, 64-shard multi-core level-synchronous parallel BFS (`-workers N|auto`), auto-gated Stubborn-Set Partial-Order Reduction (POR), deadlock detection (on by default like TLC, disable with `-deadlock`), native weak and strong fairness liveness checking (`P ~> Q`, `[]<>Q` under `WF_vars` and `SF_vars` via compact CSR + iterative Tarjan / Emerson-Lei SCC with full lasso traces), a 128-bit fingerprint-only `--low-mem` mode with shortest-trace recovery on failure, and stateless Swarm mode for large symbolic integer ranges.
-2. **Symbolic IC3/PDR Backend (`--engine ic3` / `--engine auto` / `compile`):** Emits standard **BTOR2** for `pono`, `btormc`, or `rIC3` to prove unbounded safety across $2^{64}+$ states in megabytes of RAM (`--engine auto` races Native and IC3 in parallel when a BTOR2 solver is available).
+- **Bit-packed Native Engine (default):** Flat short-circuiting bytecode VM over inline `[u64; W]` states, guard-variable bucket dispatch, 64-shard parallel BFS (`-workers auto`), and auto-gated Stubborn-Set POR.
+- **Safety, Deadlock & Fairness Liveness:** Verifies state invariants, deadlocks (on by default; disable with `-deadlock`), two-state action properties (`[][P]_vars`), and temporal liveness (`P ~> Q`, `[]<>Q`) under both weak fairness (`WF_vars`) and strong fairness (`SF_vars`) with concrete lasso traces.
+- **Low-Memory Mode (`--low-mem`):** 128-bit dual-fingerprint BFS that cuts peak RAM ~3x to 4x on large state spaces while automatically recovering the shortest counterexample trace if a bug is found.
+- **Symbolic IC3/PDR (`--engine ic3` / `--engine auto`):** Emits standard **BTOR2** for `pono`, `btormc`, or `rIC3` to prove unbounded safety over $2^{64}+$ states; `--engine auto` races Native and IC3 in parallel when a solver is available.
+- **Zero External Dependencies:** Compiles offline on Windows, Linux, and macOS using only the Rust standard library.
 
-## Benchmarks (`tlaplus/Examples` & Classic Protocols)
+## Benchmarks
 
-All models below use unmodified standard `.tla` files (see [benchmarks/README.md](benchmarks/README.md) to reproduce). Every run was verified for **exact distinct state and transition parity** across tools (8 workers on Windows 11, AMD Ryzen 5 6000 series, 16 GB RAM):
+All models below use unmodified standard `.tla` specifications (from [`tlaplus/Examples`](https://github.com/tlaplus/Examples) and `examples/`; see [benchmarks/README.md](benchmarks/README.md) to reproduce). Every run was verified for **exact distinct state and transition parity** across tools (8 workers):
 
 | Benchmark (8 workers) | States / Transitions | **Zorn** (Wall / Peak RAM) | `everystate` 0.4.6 (Wall / Peak RAM) | TLC 2.19 (Wall / Peak RAM) |
 |---|---:|---|---|---|
@@ -25,63 +28,66 @@ All models below use unmodified standard `.tla` files (see [benchmarks/README.md
 
 Also verified on `DieHard` (6-step optimal trace in 0.07 ms), `MissionariesAndCannibals` (11-step optimal trace in 4.3 ms), and `Peterson` (exact 42 states / 76 transitions in 0.08 ms engine time).
 
-## Supported Standard TLA+ Features
-
-- `SPECIFICATION Spec` (as well as explicit `INIT` / `NEXT`), `CHECK_DEADLOCK`, `CONSTANTS`, `VARIABLES`, `LET ... IN` (including parametric local operators), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`, `CHOOSE`, `DOMAIN`, `UNION`, `ENABLED`, `<=>`, `=<`, `*`, `\div`, `%`, unary `-`
-- Booleans, bounded integers (`--int-width B`), interned string enums, records, finite-domain functions (`[D |-> ...]` and `[D -> C]`), nested 2D maps, chained `EXCEPT` (`![w][a].field = ...`, `![i].uses = ...`), sequential primed references (`small' = small - (big' - big)`)
-- Bounded `Sequences` (`<<>>`, `Append`, `Len`, `Head`, `Tail`, `1..Len(s)`)
-- Finite bitsets (`BitSet`, `IntBitSet`, `PairBitSet` for `<<int, enum>>` sets), `SUBSET`, `Cardinality`, `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, `{x \in S : P(x)}`, `{f(x) : x \in S}`
-- State invariants (`INVARIANTS`), deadlock checking (`-deadlock` to disable), two-state action properties (`[][P]_vars`), and temporal liveness (`P ~> Q`, `[]<>Q`, `\A x \in S : ...`) under both weak fairness (`WF_vars`) and strong fairness (`SF_vars`)
-
-## Quickstart (Windows, Linux, macOS)
+## Quickstart
 
 ```bash
 cargo test --release
 cargo build --release
 ```
 
-### CLI Usage
+### Standalone Checks (No External Tools)
+
+```bash
+# Two-Phase Commit (6 RMs, 50,816 states)
+./target/release/zorn check examples/two_phase_commit.tla examples/two_phase_commit_6rm.cfg -workers auto
+
+# EWD840 termination detection with WF_vars liveness (786,942 states)
+./target/release/zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto
+
+# DiningPhilosophers with 11 SF_vars strong fairness constraints
+./target/release/zorn check benchmarks/specs/DiningPhilosophers.tla benchmarks/specs/DiningPhilosophers_N11.cfg --int-width 8 -workers auto
+
+# Low-RAM fingerprint-only mode (33.7 MB RAM for 786,942 states / 26.5M transitions)
+./target/release/zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto --low-mem
+
+# Buggy spec (prints shortest TLA+ counterexample trace)
+./target/release/zorn check examples/bank_transfer_buggy.tla examples/bank_transfer_buggy.cfg
+```
+
+### Symbolic IC3/PDR & BTOR2 Export
+
+Zorn auto-detects `rIC3`, `pono`, and `btormc` via `ZORN_SOLVER`, `PATH`, or `OSS_CAD_SUITE` (or `--solver <path>`). Prebuilt Windows binaries for `pono` and `btormc` are available in the [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases).
+
+```bash
+# Prove 64-bit BankTransfer unbounded safe (portfolio Native + IC3)
+./target/release/zorn check examples/bank_transfer_64bit.tla --engine auto
+
+# Export standalone BTOR2
+./target/release/zorn compile examples/two_phase_commit.tla examples/two_phase_commit.cfg -o two_phase_commit.btor2
+```
+
+## CLI Usage
 
 ```text
 zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3|auto] [-workers N|auto] [--low-mem] [--no-liveness] [--no-deadlock|-deadlock] [--no-por|--force-por] [--max-states N] [--int-width B] [--solver <bin>]
 zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 ```
 
-### Run Standalone (Zero External Tools Required)
+## Supported Standard TLA+ Subset
 
-```bash
-# Exhaustive bit-packed BFS + Stubborn-Set POR on ParallelWorkers (6 workers)
-./target/release/zorn check examples/parallel_workers.tla examples/parallel_workers.cfg
+- **Structure & config:** `SPECIFICATION`, `INIT` / `NEXT`, `CHECK_DEADLOCK`, `CONSTANTS`, `VARIABLES`, `LET ... IN` (including parametric local ops), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`
+- **Expressions:** `CHOOSE`, `DOMAIN`, `UNION`, `ENABLED`, `<=>`, `=<`, `+`, `-`, `*`, `\div`, `%`, unary `-`, sequential primed references (`small' = small - (big' - big)`)
+- **Data types:** booleans, fixed-width integers (`--int-width B`), interned string enums, records, finite-domain maps (`[D |-> ...]` and `[D -> C]`), nested 2D maps, chained `EXCEPT`, bounded `Sequences` (`<<>>`, `Append`, `Len`, `Head`, `Tail`, `1..Len(s)`), and bitsets (`BitSet`, `IntBitSet`, `PairBitSet`, `SUBSET`, `Cardinality`, `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, set filters, set maps)
+- **Properties:** state invariants (`INVARIANTS`), deadlocks, two-state action properties (`[][P]_vars`), and liveness (`P ~> Q`, `[]<>Q`, quantified obligations) under `WF_vars` and `SF_vars`
 
-# Exhaustive parallel BFS on Two-Phase Commit (6 RMs, 50,816 states)
-./target/release/zorn check examples/two_phase_commit.tla examples/two_phase_commit_6rm.cfg -workers auto
+## Documentation & Contributing
 
-# Official tlaplus/Examples: EWD840 with weak fairness liveness (786,942 states)
-./target/release/zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto
-
-# Official tlaplus/Examples: DiningPhilosophers with 11 strong fairness constraints
-./target/release/zorn check benchmarks/specs/DiningPhilosophers.tla benchmarks/specs/DiningPhilosophers_N11.cfg --int-width 8 -workers auto
-
-# Low-RAM 128-bit fingerprint-only mode (33.7 MB RAM for 786,942 states / 26.5M transitions)
-./target/release/zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto --low-mem
-
-# Intentionally buggy Bank Transfer (prints readable TLA+ counterexample trace)
-./target/release/zorn check examples/bank_transfer_buggy.tla examples/bank_transfer_buggy.cfg
-```
-
-### Run Symbolic IC3/PDR via `pono`, `btormc`, or `rIC3` (Unbounded $2^{64}+$ Proofs)
-
-Zorn auto-detects `rIC3`, `pono`, and `btormc` via `ZORN_SOLVER`, `PATH`, or `OSS_CAD_SUITE` (or accepts `--solver <path>`). On Windows, prebuilt `pono.exe` and `btormc.exe` are available via the [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases).
-
-```bash
-# Prove 64-bit BankTransfer unbounded safe via IC3/PDR (or --engine auto portfolio)
-./target/release/zorn check examples/bank_transfer_64bit.tla --engine auto
-
-# Emit standalone BTOR2 for external solvers
-./target/release/zorn compile examples/two_phase_commit.tla examples/two_phase_commit.cfg -o two_phase_commit.btor2
-```
+- [ARCHITECTURE.md](ARCHITECTURE.md): 5-stage compiler and engine architecture
+- [benchmarks/README.md](benchmarks/README.md): benchmark specs and reproduction scripts
+- [CONTRIBUTING.md](CONTRIBUTING.md): local checks and Conventional Commits guide
+- [LICENSE](LICENSE): MIT
 
 ## Tested Environment
 
 - Windows 11 (x64), AMD Ryzen 5 6000 series, 16 GB RAM, Rust `stable-x86_64-pc-windows-msvc`
-- Symbolic IC3/PDR backend verified with OSS CAD Suite (`pono` / `btormc`)
+- Symbolic IC3/PDR verified with OSS CAD Suite (`pono` / `btormc`)

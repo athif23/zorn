@@ -1,5 +1,7 @@
 # Zorn
 
+[![CI](https://github.com/athif23/zorn/actions/workflows/ci.yml/badge.svg)](https://github.com/athif23/zorn/actions/workflows/ci.yml)
+
 **A fast, zero-dependency TLA+ compiler and model checker written in Rust.**
 
 Zorn compiles statically-shaped standard TLA+ specifications into a bit-packed **Flat-IR** and verifies them standalone (no Java or TLC required). It adds zero custom syntax so every spec stays 100% valid in TLC, and intentionally rejects dynamically-typed ZF set tricks (such as heterogeneous sets) by design.

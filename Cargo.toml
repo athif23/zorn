@@ -3,6 +3,7 @@ name = "zorn"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/athif23/zorn"
 description = "Fast, zero-dependency TLA+ compiler and verification engine (bit-packed parallel BFS, liveness, POR, and BTOR2/IC3)"
 
 [dependencies]

@@ -2,5 +2,6 @@
 **/*.rs.bk
 *.btor2
 *.profraw
+HANDOFF.md
 .DS_Store
 Thumbs.db

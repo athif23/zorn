@@ -79,7 +79,9 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GH_REPO}" \
             --title "Zorn ${GITHUB_REF_NAME}" \
             --generate-notes

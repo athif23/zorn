@@ -144,7 +144,7 @@ struct Lowerer<'a> {
     finite_sets: BTreeMap<String, Vec<String>>,
     default_universe: Vec<String>,
     enum_ty: ScalarType,
-    /// Per-variable inferred bitset type (either `BitSet(universe)` or `IntBitSet(16)`).
+    /// Per-variable inferred bitset type (either `BitSet(universe)` or `IntBitSet(64)`).
     inferred_set_types: BTreeMap<String, ScalarType>,
 }
 
@@ -1073,7 +1073,7 @@ impl<'a> Lowerer<'a> {
                 if matches!(body.as_ref(), Expr::Tuple(t) if t.len() == 2) {
                     None
                 } else {
-                    Some(ScalarType::IntBitSet(16))
+                    Some(ScalarType::IntBitSet(64))
                 }
             }
             Expr::If {
@@ -2740,7 +2740,7 @@ impl<'a> Lowerer<'a> {
                 let target_ty = match set_hint {
                     Some(ty @ ScalarType::PairBitSet { .. }) => ty.clone(),
                     Some(ScalarType::IntBitSet(bw)) => ScalarType::IntBitSet(*bw),
-                    _ => ScalarType::IntBitSet(16),
+                    _ => ScalarType::IntBitSet(64),
                 };
                 self.lower_set_map(body, binders, env, at_val, allow_next, &target_ty)
             }
@@ -4617,7 +4617,7 @@ fn find_append_elem(expr: &Expr, seq_var: &str) -> Option<Expr> {
     }
 }
 
-/// Infer whether `{}`-initialized set variables/fields hold integers (`IntBitSet(16)`) or elements
+/// Infer whether `{}`-initialized set variables/fields hold integers (`IntBitSet(64)`) or elements
 /// of a specific finite set (e.g. `Accounts` for `gone`/`listed`).
 fn collect_int_symbols(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
@@ -4775,7 +4775,7 @@ fn scan_set_usage(
                 out,
             );
         }
-        // `var \cup {int_expr}` or `var \cup {f(x) : ...}` -> IntBitSet(16) or PairBitSet
+        // `var \cup {int_expr}` or `var \cup {f(x) : ...}` -> IntBitSet(64) or PairBitSet
         Expr::Binary {
             op: BinOp::SetCup,
             lhs,
@@ -4786,7 +4786,7 @@ fn scan_set_usage(
                     Expr::SetEnum(elems) if elems.len() == 1 => {
                         let e = &elems[0];
                         if is_likely_int_expr(e, int_syms) {
-                            out.entry(target).or_insert(ScalarType::IntBitSet(16));
+                            out.entry(target).or_insert(ScalarType::IntBitSet(64));
                         }
                     }
                     Expr::SetMap { body, .. } => {
@@ -4796,7 +4796,7 @@ fn scan_set_usage(
                                 universe: default_universe.to_vec(),
                             });
                         } else {
-                            out.entry(target).or_insert(ScalarType::IntBitSet(16));
+                            out.entry(target).or_insert(ScalarType::IntBitSet(64));
                         }
                     }
                     _ => {}

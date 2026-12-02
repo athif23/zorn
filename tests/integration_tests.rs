@@ -891,4 +891,30 @@ Inv ==
         NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 2),
         other => panic!("Expected OpsCheck ExhaustiveSafe(2), got {:?}", other),
     }
+
+    // Verify 64-bit IntBitSet tracks integer elements above 15 (e.g. 20 and 50).
+    let intset_tla = r#"
+---- MODULE IntSet64 ----
+EXTENDS Naturals
+VARIABLES s, n
+vars == <<s, n>>
+Init == s = {} /\ n = 20
+Add ==
+    /\ n <= 50
+    /\ s' = s \cup {n}
+    /\ n' = n + 30
+Next == Add \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+HasBigInts == (n > 50) => (20 \in s /\ 50 \in s /\ ~(21 \in s))
+====
+"#;
+    let intset_cfg = "SPECIFICATION Spec\nINVARIANTS HasBigInts\n";
+    let intset_flat = compile_inline(intset_tla, intset_cfg, 8);
+    match NativeEngine::new(&intset_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 3),
+        other => panic!("Expected IntSet64 ExhaustiveSafe(3), got {:?}", other),
+    }
 }

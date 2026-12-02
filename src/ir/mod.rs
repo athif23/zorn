@@ -1,0 +1,234 @@
+pub mod lower;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use lower::{lower_to_flat_ir, LowerOptions};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScalarType {
+    Bool,
+    UInt(u32),
+    Enum(Vec<String>),
+    /// Finite bitmask set over a fixed ordered universe (e.g. `Targets = {"1", "2"}`).
+    BitSet(Vec<String>),
+    /// Bitmask set over small non-negative integers `0..(width-1)` (bit `k` = integer `k` present).
+    IntBitSet(u32),
+    /// Bitmask set of `<<int, enum>>` pairs: bit `elem_idx * int_width + int_val` is set.
+    PairBitSet {
+        int_width: u32,
+        universe: Vec<String>,
+    },
+}
+
+impl ScalarType {
+    pub fn bit_width(&self) -> u32 {
+        match self {
+            ScalarType::Bool => 1,
+            ScalarType::UInt(w) => *w,
+            ScalarType::Enum(variants) => {
+                let n = variants.len().max(2);
+                let mut bits = 0u32;
+                let mut cap = 1usize;
+                while cap < n {
+                    cap <<= 1;
+                    bits += 1;
+                }
+                bits.max(1)
+            }
+            ScalarType::BitSet(universe) => (universe.len() as u32).max(1),
+            ScalarType::IntBitSet(w) => (*w).max(1),
+            ScalarType::PairBitSet {
+                int_width,
+                universe,
+            } => ((*int_width) * (universe.len() as u32).max(1)).clamp(1, 64),
+        }
+    }
+
+    pub fn enum_index(&self, s: &str) -> Option<u64> {
+        match self {
+            ScalarType::Enum(variants) => variants.iter().position(|v| v == s).map(|i| i as u64),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatVar {
+    pub id: usize,
+    /// Human-readable TLA+ name, e.g. `rmState[rm1]`, `run.phase`, or `alice`.
+    pub display_name: String,
+    /// BTOR2-safe identifier, e.g. `rmState__rm1`, `run__phase`, or `alice`.
+    pub btor_symbol: String,
+    pub ty: ScalarType,
+    pub init: FlatExpr,
+    /// Optional list of initial values when Init has nondeterministic `\in` choices.
+    pub init_choices: Vec<FlatExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatInput {
+    pub id: usize,
+    pub name: String,
+    pub width: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlatBinOp {
+    And,
+    Or,
+    Implies,
+    BitAnd,
+    BitOr,
+    Eq,
+    Neq,
+    Ult,
+    Ulte,
+    Ugt,
+    Ugte,
+    Add,
+    Sub,
+    Shl,
+}
+
+#[derive(Debug, Clone)]
+pub enum FlatExpr {
+    BoolConst(bool),
+    BitVecConst {
+        value: u64,
+        width: u32,
+    },
+    Var(usize),
+    /// Next-state value of a variable (used in two-state action properties `[][P]_vars`).
+    NextVar(usize),
+    Input(usize),
+    Not(Box<FlatExpr>),
+    BitNot {
+        expr: Box<FlatExpr>,
+        width: u32,
+    },
+    Binary {
+        op: FlatBinOp,
+        lhs: Box<FlatExpr>,
+        rhs: Box<FlatExpr>,
+        width: u32,
+    },
+    Ite {
+        cond: Box<FlatExpr>,
+        then_br: Box<FlatExpr>,
+        else_br: Box<FlatExpr>,
+        width: u32,
+    },
+}
+
+impl FlatExpr {
+    pub fn width(&self, vars: &[FlatVar], inputs: &[FlatInput]) -> u32 {
+        match self {
+            FlatExpr::BoolConst(_) => 1,
+            FlatExpr::BitVecConst { width, .. } => *width,
+            FlatExpr::Var(id) | FlatExpr::NextVar(id) => vars[*id].ty.bit_width(),
+            FlatExpr::Input(id) => inputs[*id].width,
+            FlatExpr::Not(_) => 1,
+            FlatExpr::BitNot { width, .. } => *width,
+            FlatExpr::Binary { width, .. } => *width,
+            FlatExpr::Ite { width, .. } => *width,
+        }
+    }
+
+    pub fn collect_reads(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            FlatExpr::BoolConst(_) | FlatExpr::BitVecConst { .. } | FlatExpr::Input(_) => {}
+            FlatExpr::Var(id) | FlatExpr::NextVar(id) => {
+                out.insert(*id);
+            }
+            FlatExpr::Not(e) | FlatExpr::BitNot { expr: e, .. } => e.collect_reads(out),
+            FlatExpr::Binary { lhs, rhs, .. } => {
+                lhs.collect_reads(out);
+                rhs.collect_reads(out);
+            }
+            FlatExpr::Ite {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                cond.collect_reads(out);
+                then_br.collect_reads(out);
+                else_br.collect_reads(out);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatAction {
+    pub name: String,
+    pub guard: FlatExpr,
+    /// Map from FlatVar id -> next-state FlatExpr (omitted variables stay unchanged).
+    pub updates: BTreeMap<usize, FlatExpr>,
+    /// Static read/write footprints for Partial-Order Reduction (POR) analysis.
+    pub reads: BTreeSet<usize>,
+    pub writes: BTreeSet<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatSystem {
+    pub module_name: String,
+    pub vars: Vec<FlatVar>,
+    pub inputs: Vec<FlatInput>,
+    pub actions: Vec<FlatAction>,
+    pub invariant: FlatExpr,
+    /// Two-state safety properties `[][P(s, s')]_vars`.
+    pub action_properties: Vec<(String, FlatExpr)>,
+    /// Weak fairness constraints `WF_vars(A)` extracted from `Spec`.
+    pub weak_fairness: Vec<FairnessGroup>,
+    /// Leads-to liveness properties `P ~> Q` to verify via Tarjan SCC.
+    pub liveness_properties: Vec<LivenessProperty>,
+    /// Temporal properties that could not yet be lowered.
+    pub skipped_properties: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FairnessGroup {
+    pub name: String,
+    pub actions: Vec<FlatAction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LivenessProperty {
+    pub name: String,
+    pub obligations: Vec<(FlatExpr, FlatExpr)>,
+}
+
+impl FlatSystem {
+    pub fn total_state_bits(&self) -> u32 {
+        self.vars.iter().map(|v| v.ty.bit_width()).sum()
+    }
+
+    pub fn independent_action_pair_stats(&self) -> (usize, usize) {
+        let n = self.actions.len();
+        if n < 2 {
+            return (0, 0);
+        }
+        let mut total = 0;
+        let mut indep = 0;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                total += 1;
+                let a = &self.actions[i];
+                let b = &self.actions[j];
+                let a_conflicts_b = a
+                    .writes
+                    .iter()
+                    .any(|w| b.reads.contains(w) || b.writes.contains(w));
+                let b_conflicts_a = b
+                    .writes
+                    .iter()
+                    .any(|w| a.reads.contains(w) || a.writes.contains(w));
+                if !a_conflicts_b && !b_conflicts_a {
+                    indep += 1;
+                }
+            }
+        }
+        (indep, total)
+    }
+}

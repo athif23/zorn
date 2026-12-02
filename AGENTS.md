@@ -1,0 +1,24 @@
+# AGENTS.md
+
+Guidelines for coding agents working in Kestrel.
+
+## Architecture Pointer
+Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing the IR, lowering passes, bytecode VM, parallel BFS, liveness SCC checker, POR, or BTOR2 emitter.
+
+## Core Invariants
+- **Standard TLA+ compatibility:** Every `.tla` and `.cfg` accepted by Kestrel must remain valid standard TLA+ in TLC. Infer types and bounds statically from `Init`, `CONSTANTS`, and AST usage rather than inventing custom syntax or mandatory annotations.
+- **Zero external dependencies:** Keep `[dependencies]` in `Cargo.toml` empty so builds stay instant, offline, and cross-platform.
+- **BTOR2 node ordering:** Emit `init` value expressions before their `state` declarations so `state_id > init_val_id` holds for `pono`, `btormc`, and `rIC3` (enforced by `validate_btor2_structure` in `tests/integration_tests.rs`).
+- **Soundness verification:** Every new language construct, optimization, or verification pass needs both a positive test (exact state count matching TLC/oracle when feasible) and a negative test proving real violations are still caught.
+
+## Verification Gate
+Run all three commands and confirm zero warnings before finishing a change:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --release
+```
+
+## Commits
+Use Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `perf:`, `chore:` (e.g., `feat: add strong fairness liveness support`). Stage named paths only.

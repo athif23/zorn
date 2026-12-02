@@ -1,0 +1,9 @@
+[package]
+name = "kestrel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fast, zero-dependency TLA+ compiler and verification engine (bit-packed parallel BFS, liveness, POR, and BTOR2/IC3)"
+
+[dependencies]
+# Intentionally zero external dependencies for fast, offline, cross-platform builds.

@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.btor2
+*.profraw
+.DS_Store
+Thumbs.db

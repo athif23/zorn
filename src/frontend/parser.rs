@@ -1,0 +1,876 @@
+use std::collections::BTreeMap;
+
+use crate::frontend::ast::{
+    BinOp, ConfigAst, ConstValue, ExceptStep, Expr, ModuleAst, OpDef, UnOp,
+};
+use crate::frontend::lexer::{tokenize, Token, TokenKind};
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos]
+    }
+
+    fn peek_kind(&self) -> &TokenKind {
+        &self.tokens[self.pos].kind
+    }
+
+    fn peek_at(&self, offset: usize) -> &TokenKind {
+        let idx = (self.pos + offset).min(self.tokens.len() - 1);
+        &self.tokens[idx].kind
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.tokens[self.pos].clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn expect(&mut self, expected: TokenKind) -> Result<Token, String> {
+        let tok = self.peek().clone();
+        if tok.kind == expected {
+            self.bump();
+            Ok(tok)
+        } else {
+            Err(format!(
+                "Expected {:?}, found {:?} at {}:{}",
+                expected, tok.kind, tok.line, tok.col
+            ))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, String> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Ident(s) => {
+                self.bump();
+                Ok(s)
+            }
+            other => Err(format!(
+                "Expected identifier, found {:?} at {}:{}",
+                other, tok.line, tok.col
+            )),
+        }
+    }
+
+    fn parse_ident_list(&mut self) -> Result<Vec<String>, String> {
+        let mut items = vec![self.expect_ident()?];
+        while *self.peek_kind() == TokenKind::Comma {
+            self.bump();
+            items.push(self.expect_ident()?);
+        }
+        Ok(items)
+    }
+
+    fn parse_module(&mut self) -> Result<ModuleAst, String> {
+        self.expect(TokenKind::ModuleHeader)?;
+        self.expect(TokenKind::Module)?;
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::ModuleHeader)?;
+
+        let mut extends = Vec::new();
+        let mut constants = Vec::new();
+        let mut variables = Vec::new();
+        let mut defs = Vec::new();
+
+        while *self.peek_kind() != TokenKind::ModuleEnd && *self.peek_kind() != TokenKind::Eof {
+            match self.peek_kind() {
+                TokenKind::Extends => {
+                    self.bump();
+                    extends.extend(self.parse_ident_list()?);
+                }
+                TokenKind::Constants => {
+                    self.bump();
+                    constants.extend(self.parse_ident_list()?);
+                }
+                TokenKind::Variables => {
+                    self.bump();
+                    variables.extend(self.parse_ident_list()?);
+                }
+                TokenKind::Ident(_) => {
+                    defs.push(self.parse_op_def()?);
+                }
+                other => {
+                    let t = self.peek();
+                    return Err(format!(
+                        "Unexpected top-level token {:?} at {}:{}",
+                        other, t.line, t.col
+                    ));
+                }
+            }
+        }
+
+        if *self.peek_kind() == TokenKind::ModuleEnd {
+            self.bump();
+        }
+
+        Ok(ModuleAst {
+            name,
+            extends,
+            constants,
+            variables,
+            defs,
+        })
+    }
+
+    fn parse_op_def(&mut self) -> Result<OpDef, String> {
+        let name = self.expect_ident()?;
+        let mut params = Vec::new();
+        if *self.peek_kind() == TokenKind::LParen {
+            self.bump();
+            if *self.peek_kind() != TokenKind::RParen {
+                params = self.parse_ident_list()?;
+            }
+            self.expect(TokenKind::RParen)?;
+        }
+        self.expect(TokenKind::DefEq)?;
+        let body = self.parse_expr(0)?;
+        Ok(OpDef { name, params, body })
+    }
+
+    fn parse_expr(&mut self, min_col: usize) -> Result<Expr, String> {
+        // Bulleted /\ or \/ lists using column indentation.
+        match self.peek_kind() {
+            TokenKind::And => {
+                let bullet_col = self.peek().col;
+                if bullet_col < min_col {
+                    return Err(format!(
+                        "Unexpected indentation for '/\\' at {}:{}",
+                        self.peek().line,
+                        bullet_col
+                    ));
+                }
+                self.bump();
+                let mut acc = self.parse_expr(bullet_col + 1)?;
+                while *self.peek_kind() == TokenKind::And && self.peek().col == bullet_col {
+                    self.bump();
+                    let rhs = self.parse_expr(bullet_col + 1)?;
+                    acc = Expr::Binary {
+                        op: BinOp::And,
+                        lhs: Box::new(acc),
+                        rhs: Box::new(rhs),
+                    };
+                }
+                return Ok(acc);
+            }
+            TokenKind::Or => {
+                let bullet_col = self.peek().col;
+                if bullet_col < min_col {
+                    return Err(format!(
+                        "Unexpected indentation for '\\/' at {}:{}",
+                        self.peek().line,
+                        bullet_col
+                    ));
+                }
+                self.bump();
+                let mut acc = self.parse_expr(bullet_col + 1)?;
+                while *self.peek_kind() == TokenKind::Or && self.peek().col == bullet_col {
+                    self.bump();
+                    let rhs = self.parse_expr(bullet_col + 1)?;
+                    acc = Expr::Binary {
+                        op: BinOp::Or,
+                        lhs: Box::new(acc),
+                        rhs: Box::new(rhs),
+                    };
+                }
+                return Ok(acc);
+            }
+            _ => {}
+        }
+
+        self.parse_control_or_quantifier(min_col)
+    }
+
+    fn parse_control_or_quantifier(&mut self, min_col: usize) -> Result<Expr, String> {
+        match self.peek_kind() {
+            TokenKind::Exists | TokenKind::Forall => {
+                let is_exists = *self.peek_kind() == TokenKind::Exists;
+                self.bump();
+                let mut binders = Vec::new();
+                loop {
+                    let mut vars = vec![self.expect_ident()?];
+                    while *self.peek_kind() == TokenKind::Comma {
+                        self.bump();
+                        vars.push(self.expect_ident()?);
+                    }
+                    self.expect(TokenKind::InOp)?;
+                    let domain = self.parse_expr(min_col)?;
+                    for v in vars {
+                        binders.push((v, domain.clone()));
+                    }
+                    if *self.peek_kind() == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::Colon)?;
+                let mut body = self.parse_expr(min_col)?;
+                for (var, domain) in binders.into_iter().rev() {
+                    body = if is_exists {
+                        Expr::Exists {
+                            var,
+                            domain: Box::new(domain),
+                            body: Box::new(body),
+                        }
+                    } else {
+                        Expr::Forall {
+                            var,
+                            domain: Box::new(domain),
+                            body: Box::new(body),
+                        }
+                    };
+                }
+                Ok(body)
+            }
+            TokenKind::Let => {
+                self.bump();
+                let mut defs = Vec::new();
+                while *self.peek_kind() != TokenKind::InKw && *self.peek_kind() != TokenKind::Eof {
+                    defs.push(self.parse_op_def()?);
+                }
+                self.expect(TokenKind::InKw)?;
+                let body = self.parse_expr(min_col)?;
+                Ok(Expr::Let {
+                    defs,
+                    body: Box::new(body),
+                })
+            }
+            TokenKind::Case => {
+                self.bump();
+                let mut arms = Vec::new();
+                let mut other = None;
+                loop {
+                    if *self.peek_kind() == TokenKind::Other {
+                        self.bump();
+                        self.expect(TokenKind::Arrow)?;
+                        other = Some(Box::new(self.parse_expr(min_col)?));
+                    } else {
+                        let cond = self.parse_expr(min_col)?;
+                        self.expect(TokenKind::Arrow)?;
+                        let val = self.parse_expr(min_col)?;
+                        arms.push((cond, val));
+                    }
+                    if *self.peek_kind() == TokenKind::Box && self.peek().col >= min_col {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Expr::Case { arms, other })
+            }
+            TokenKind::If => {
+                self.bump();
+                let cond = self.parse_expr(min_col)?;
+                self.expect(TokenKind::Then)?;
+                let then_br = self.parse_expr(min_col)?;
+                self.expect(TokenKind::Else)?;
+                let else_br = self.parse_expr(min_col)?;
+                Ok(Expr::If {
+                    cond: Box::new(cond),
+                    then_br: Box::new(then_br),
+                    else_br: Box::new(else_br),
+                })
+            }
+            _ => self.parse_leads_to(min_col),
+        }
+    }
+
+    fn parse_leads_to(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_implies(min_col)?;
+        while *self.peek_kind() == TokenKind::LeadsTo && self.peek().col >= min_col {
+            self.bump();
+            let rhs = self.parse_implies(min_col)?;
+            lhs = Expr::Binary {
+                op: BinOp::LeadsTo,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_implies(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_or(min_col)?;
+        while *self.peek_kind() == TokenKind::Implies && self.peek().col >= min_col {
+            self.bump();
+            let rhs = self.parse_expr(min_col)?;
+            lhs = Expr::Binary {
+                op: BinOp::Implies,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_or(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_and(min_col)?;
+        while *self.peek_kind() == TokenKind::Or && self.peek().col >= min_col {
+            self.bump();
+            let rhs = self.parse_and(min_col)?;
+            lhs = Expr::Binary {
+                op: BinOp::Or,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_comparison(min_col)?;
+        while *self.peek_kind() == TokenKind::And && self.peek().col >= min_col {
+            self.bump();
+            let rhs = self.parse_comparison(min_col)?;
+            lhs = Expr::Binary {
+                op: BinOp::And,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_comparison(&mut self, min_col: usize) -> Result<Expr, String> {
+        let lhs = self.parse_set_op(min_col)?;
+        let op = match self.peek_kind() {
+            TokenKind::Eq => Some(BinOp::Eq),
+            TokenKind::Neq => Some(BinOp::Neq),
+            TokenKind::Lt => Some(BinOp::Lt),
+            TokenKind::Le => Some(BinOp::Le),
+            TokenKind::Gt => Some(BinOp::Gt),
+            TokenKind::Ge => Some(BinOp::Ge),
+            TokenKind::InOp => Some(BinOp::In),
+            TokenKind::NotInOp => Some(BinOp::NotIn),
+            TokenKind::SubsetEq => Some(BinOp::SubsetEq),
+            _ => None,
+        };
+        if let Some(op) = op {
+            if self.peek().col >= min_col {
+                self.bump();
+                let rhs = self.parse_set_op(min_col)?;
+                return Ok(Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                });
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_set_op(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_range(min_col)?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Backslash => Some(BinOp::SetMinus),
+                TokenKind::Cap => Some(BinOp::SetCap),
+                TokenKind::Cup => Some(BinOp::SetCup),
+                _ => None,
+            };
+            if let Some(op) = op {
+                if self.peek().col >= min_col {
+                    self.bump();
+                    let rhs = self.parse_range(min_col)?;
+                    lhs = Expr::Binary {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    };
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_range(&mut self, min_col: usize) -> Result<Expr, String> {
+        let lhs = self.parse_additive(min_col)?;
+        if *self.peek_kind() == TokenKind::DotDot && self.peek().col >= min_col {
+            self.bump();
+            let rhs = self.parse_additive(min_col)?;
+            return Ok(Expr::Range {
+                lo: Box::new(lhs),
+                hi: Box::new(rhs),
+            });
+        }
+        Ok(lhs)
+    }
+
+    fn parse_additive(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary(min_col)?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Plus => Some(BinOp::Add),
+                TokenKind::Minus => Some(BinOp::Sub),
+                _ => None,
+            };
+            if let Some(op) = op {
+                if self.peek().col >= min_col {
+                    self.bump();
+                    let rhs = self.parse_unary(min_col)?;
+                    lhs = Expr::Binary {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    };
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self, min_col: usize) -> Result<Expr, String> {
+        if *self.peek_kind() == TokenKind::Not {
+            self.bump();
+            let expr = self.parse_unary(min_col)?;
+            return Ok(Expr::Unary {
+                op: UnOp::Not,
+                expr: Box::new(expr),
+            });
+        }
+        if *self.peek_kind() == TokenKind::Subset {
+            self.bump();
+            let expr = self.parse_unary(min_col)?;
+            return Ok(Expr::Subset(Box::new(expr)));
+        }
+        if *self.peek_kind() == TokenKind::Box {
+            // [][P]_vars action property
+            self.bump();
+            self.expect(TokenKind::LBracket)?;
+            let body = self.parse_expr(0)?;
+            self.expect(TokenKind::RBracket)?;
+            let sub = self.expect_ident()?;
+            let subscript = sub.strip_prefix('_').unwrap_or(&sub).to_string();
+            return Ok(Expr::AlwaysAction {
+                body: Box::new(body),
+                subscript,
+            });
+        }
+        self.parse_postfix(min_col)
+    }
+
+    fn parse_postfix(&mut self, min_col: usize) -> Result<Expr, String> {
+        let mut expr = self.parse_primary(min_col)?;
+        loop {
+            match self.peek_kind() {
+                TokenKind::LBracket => {
+                    self.bump();
+                    let arg = self.parse_expr(0)?;
+                    self.expect(TokenKind::RBracket)?;
+                    expr = Expr::FuncApp {
+                        func: Box::new(expr),
+                        arg: Box::new(arg),
+                    };
+                }
+                TokenKind::Dot => {
+                    self.bump();
+                    let field = self.expect_ident()?;
+                    expr = Expr::FieldAccess {
+                        base: Box::new(expr),
+                        field,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self, min_col: usize) -> Result<Expr, String> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::True => {
+                self.bump();
+                Ok(Expr::Bool(true))
+            }
+            TokenKind::False => {
+                self.bump();
+                Ok(Expr::Bool(false))
+            }
+            TokenKind::Int(v) => {
+                self.bump();
+                Ok(Expr::Int(v))
+            }
+            TokenKind::Str(s) => {
+                self.bump();
+                Ok(Expr::Str(s))
+            }
+            TokenKind::At => {
+                self.bump();
+                Ok(Expr::At)
+            }
+            TokenKind::If
+            | TokenKind::Case
+            | TokenKind::Let
+            | TokenKind::Exists
+            | TokenKind::Forall => self.parse_control_or_quantifier(min_col),
+            TokenKind::Unchanged => {
+                self.bump();
+                if *self.peek_kind() == TokenKind::LAngle {
+                    self.bump();
+                    let mut elems = Vec::new();
+                    if *self.peek_kind() != TokenKind::RAngle {
+                        elems.push(self.parse_expr(0)?);
+                        while *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                            elems.push(self.parse_expr(0)?);
+                        }
+                    }
+                    self.expect(TokenKind::RAngle)?;
+                    Ok(Expr::Unchanged(elems))
+                } else {
+                    let e = self.parse_primary(min_col)?;
+                    Ok(Expr::Unchanged(vec![e]))
+                }
+            }
+            TokenKind::LAngle => {
+                self.bump();
+                let mut elems = Vec::new();
+                if *self.peek_kind() != TokenKind::RAngle {
+                    elems.push(self.parse_expr(0)?);
+                    while *self.peek_kind() == TokenKind::Comma {
+                        self.bump();
+                        elems.push(self.parse_expr(0)?);
+                    }
+                }
+                self.expect(TokenKind::RAngle)?;
+                Ok(Expr::Tuple(elems))
+            }
+            TokenKind::LBrace => {
+                self.bump();
+                if *self.peek_kind() == TokenKind::RBrace {
+                    self.bump();
+                    return Ok(Expr::SetEnum(Vec::new()));
+                }
+                // Check for set comprehension: {x \in S : pred}
+                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && *self.peek_at(1) == TokenKind::InOp
+                {
+                    let var = self.expect_ident()?;
+                    self.expect(TokenKind::InOp)?;
+                    let domain = self.parse_expr(0)?;
+                    self.expect(TokenKind::Colon)?;
+                    let pred = self.parse_expr(0)?;
+                    self.expect(TokenKind::RBrace)?;
+                    return Ok(Expr::SetFilter {
+                        var,
+                        domain: Box::new(domain),
+                        pred: Box::new(pred),
+                    });
+                }
+                let first_expr = self.parse_expr(0)?;
+                if *self.peek_kind() == TokenKind::Colon {
+                    // Set map comprehension: {expr : x \in S, y \in T}
+                    self.bump();
+                    let mut binders = Vec::new();
+                    loop {
+                        let mut vars = vec![self.expect_ident()?];
+                        while *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                            vars.push(self.expect_ident()?);
+                        }
+                        self.expect(TokenKind::InOp)?;
+                        let domain = self.parse_expr(0)?;
+                        for v in vars {
+                            binders.push((v, domain.clone()));
+                        }
+                        if *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RBrace)?;
+                    return Ok(Expr::SetMap {
+                        body: Box::new(first_expr),
+                        binders,
+                    });
+                }
+                let mut elems = vec![first_expr];
+                while *self.peek_kind() == TokenKind::Comma {
+                    self.bump();
+                    elems.push(self.parse_expr(0)?);
+                }
+                self.expect(TokenKind::RBrace)?;
+                Ok(Expr::SetEnum(elems))
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_expr(0)?;
+                self.expect(TokenKind::RParen)?;
+                Ok(inner)
+            }
+            TokenKind::LBracket => {
+                // Can be:
+                // 1) [x \in D |-> body]  (function construct)
+                // 2) [f |-> e, g |-> e2] (record literal)
+                // 3) [base EXCEPT ![k] = v, !.f = v2]
+                self.bump();
+                let first = self.expect_ident()?;
+                if *self.peek_kind() == TokenKind::InOp {
+                    self.bump();
+                    let domain = self.parse_expr(0)?;
+                    self.expect(TokenKind::MapsTo)?;
+                    let body = self.parse_expr(0)?;
+                    self.expect(TokenKind::RBracket)?;
+                    Ok(Expr::FuncConstruct {
+                        var: first,
+                        domain: Box::new(domain),
+                        body: Box::new(body),
+                    })
+                } else if *self.peek_kind() == TokenKind::MapsTo {
+                    self.bump();
+                    let val = self.parse_expr(0)?;
+                    let mut fields = vec![(first, val)];
+                    while *self.peek_kind() == TokenKind::Comma {
+                        self.bump();
+                        let fname = self.expect_ident()?;
+                        self.expect(TokenKind::MapsTo)?;
+                        let fval = self.parse_expr(0)?;
+                        fields.push((fname, fval));
+                    }
+                    self.expect(TokenKind::RBracket)?;
+                    Ok(Expr::Record(fields))
+                } else if *self.peek_kind() == TokenKind::Arrow {
+                    self.bump();
+                    let codomain = self.parse_expr(0)?;
+                    self.expect(TokenKind::RBracket)?;
+                    Ok(Expr::FuncSet {
+                        domain: Box::new(Expr::Ident(first)),
+                        codomain: Box::new(codomain),
+                    })
+                } else if *self.peek_kind() == TokenKind::Except {
+                    self.bump();
+                    let mut updates = Vec::new();
+                    loop {
+                        self.expect(TokenKind::Bang)?;
+                        let mut steps = Vec::new();
+                        loop {
+                            if *self.peek_kind() == TokenKind::LBracket {
+                                self.bump();
+                                let k = self.parse_expr(0)?;
+                                self.expect(TokenKind::RBracket)?;
+                                steps.push(ExceptStep::Index(k));
+                            } else if *self.peek_kind() == TokenKind::Dot {
+                                self.bump();
+                                let f = self.expect_ident()?;
+                                steps.push(ExceptStep::Field(f));
+                            } else {
+                                break;
+                            }
+                        }
+                        if steps.is_empty() {
+                            return Err(format!(
+                                "Expected '[key]' or '.field' after '!' in EXCEPT at {}:{}",
+                                self.peek().line,
+                                self.peek().col
+                            ));
+                        }
+                        self.expect(TokenKind::Eq)?;
+                        let v = self.parse_expr(0)?;
+                        updates.push((steps, v));
+                        if *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RBracket)?;
+                    Ok(Expr::FuncExcept {
+                        base: Box::new(Expr::Ident(first)),
+                        updates,
+                    })
+                } else {
+                    Err(format!(
+                        "Expected '\\in', '|->', or 'EXCEPT' inside '[' at {}:{}",
+                        self.peek().line,
+                        self.peek().col
+                    ))
+                }
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                if let Some(sub) = name.strip_prefix("WF_") {
+                    if *self.peek_kind() == TokenKind::LParen {
+                        self.bump();
+                        let act = self.parse_expr(0)?;
+                        self.expect(TokenKind::RParen)?;
+                        return Ok(Expr::WeakFairness {
+                            subscript: sub.to_string(),
+                            action: Box::new(act),
+                        });
+                    }
+                }
+                if *self.peek_kind() == TokenKind::Prime {
+                    self.bump();
+                    Ok(Expr::Prime(name))
+                } else if *self.peek_kind() == TokenKind::LParen {
+                    self.bump();
+                    let mut args = Vec::new();
+                    if *self.peek_kind() != TokenKind::RParen {
+                        args.push(self.parse_expr(0)?);
+                        while *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                            args.push(self.parse_expr(0)?);
+                        }
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    Ok(Expr::Call { name, args })
+                } else {
+                    Ok(Expr::Ident(name))
+                }
+            }
+            other => Err(format!(
+                "Unexpected token {:?} in expression at {}:{}",
+                other, tok.line, tok.col
+            )),
+        }
+    }
+
+    fn parse_config(&mut self) -> Result<ConfigAst, String> {
+        let mut specification: Option<String> = None;
+        let mut init = String::new();
+        let mut next = String::new();
+        let mut invariants = Vec::new();
+        let mut properties = Vec::new();
+        let mut constants = BTreeMap::new();
+
+        while *self.peek_kind() != TokenKind::Eof {
+            let tok = self.peek().clone();
+            match tok.kind {
+                TokenKind::Constants => {
+                    self.bump();
+                    while let TokenKind::Ident(_) = self.peek_kind() {
+                        if *self.peek_at(1) != TokenKind::Eq {
+                            break;
+                        }
+                        let cname = self.expect_ident()?;
+                        self.expect(TokenKind::Eq)?;
+                        match self.peek_kind().clone() {
+                            TokenKind::LBrace => {
+                                self.bump();
+                                let elems = self.parse_ident_list()?;
+                                self.expect(TokenKind::RBrace)?;
+                                constants.insert(cname, ConstValue::ModelSet(elems));
+                            }
+                            TokenKind::Int(v) => {
+                                self.bump();
+                                constants.insert(cname, ConstValue::Int(v));
+                            }
+                            TokenKind::True => {
+                                self.bump();
+                                constants.insert(cname, ConstValue::Bool(true));
+                            }
+                            TokenKind::False => {
+                                self.bump();
+                                constants.insert(cname, ConstValue::Bool(false));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unsupported CONSTANT value {:?} in .cfg at {}:{}",
+                                    other,
+                                    self.peek().line,
+                                    self.peek().col
+                                ));
+                            }
+                        }
+                    }
+                }
+                TokenKind::Ident(ref kw) if kw == "SPECIFICATION" => {
+                    self.bump();
+                    specification = Some(self.expect_ident()?);
+                }
+                TokenKind::Ident(ref kw) if kw == "INIT" => {
+                    self.bump();
+                    init = self.expect_ident()?;
+                }
+                TokenKind::Ident(ref kw) if kw == "NEXT" => {
+                    self.bump();
+                    next = self.expect_ident()?;
+                }
+                TokenKind::Ident(ref kw) if kw == "INVARIANT" || kw == "INVARIANTS" => {
+                    self.bump();
+                    while let TokenKind::Ident(ref s) = self.peek_kind() {
+                        if matches!(
+                            s.as_str(),
+                            "INIT"
+                                | "NEXT"
+                                | "INVARIANT"
+                                | "INVARIANTS"
+                                | "PROPERTY"
+                                | "PROPERTIES"
+                                | "SPECIFICATION"
+                        ) {
+                            break;
+                        }
+                        invariants.push(self.expect_ident()?);
+                    }
+                }
+                TokenKind::Ident(ref kw) if kw == "PROPERTY" || kw == "PROPERTIES" => {
+                    self.bump();
+                    while let TokenKind::Ident(ref s) = self.peek_kind() {
+                        if matches!(
+                            s.as_str(),
+                            "INIT"
+                                | "NEXT"
+                                | "INVARIANT"
+                                | "INVARIANTS"
+                                | "PROPERTY"
+                                | "PROPERTIES"
+                                | "SPECIFICATION"
+                        ) {
+                            break;
+                        }
+                        properties.push(self.expect_ident()?);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Unexpected token {:?} in .cfg at {}:{}",
+                        other, tok.line, tok.col
+                    ));
+                }
+            }
+        }
+
+        if specification.is_none() && (init.is_empty() || next.is_empty()) {
+            return Err("Config file must specify SPECIFICATION or both INIT and NEXT".to_string());
+        }
+
+        Ok(ConfigAst {
+            specification,
+            init,
+            next,
+            invariants,
+            properties,
+            constants,
+        })
+    }
+}
+
+pub fn parse_module(src: &str) -> Result<ModuleAst, String> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_module()
+}
+
+pub fn parse_config(src: &str) -> Result<ConfigAst, String> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_config()
+}

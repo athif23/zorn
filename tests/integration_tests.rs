@@ -1246,8 +1246,9 @@ PROPERTIES AllDone
 
 #[test]
 fn test_paxos_tagged_union_messages_and_symmetry_tlc_parity() {
-    let paxos_tla =
-        std::fs::read_to_string("examples/paxos.tla").expect("should read examples/paxos.tla");
+    let paxos_tla = std::fs::read_to_string("examples/paxos.tla")
+        .expect("should read examples/paxos.tla")
+        .replace("\r\n", "\n");
 
     // 1. Positive parity test (MaxBal = 1): exact match with TLC 2.19 both without and with SYMMETRY.
     let cfg_bal1_nosym = "\
@@ -1490,8 +1491,9 @@ fn test_instance_refinement_peterson_lock_and_ewd840_td() {
     // 3. Negative (Next violation): mutate Peterson's `pc_translation` so `"a1"` maps to `"cs"`,
     // creating an illegal abstract jump `"l0" -> "cs"` that violates `Lock!Next`.
     let lock_src = std::fs::read_to_string("benchmarks/specs/Lock.tla").expect("read Lock.tla");
-    let peterson_src =
-        std::fs::read_to_string("benchmarks/specs/Peterson.tla").expect("read Peterson.tla");
+    let peterson_src = std::fs::read_to_string("benchmarks/specs/Peterson.tla")
+        .expect("read Peterson.tla")
+        .replace("\r\n", "\n");
     std::fs::write(tmp_dir.join("Lock.tla"), &lock_src).expect("write Lock.tla");
 
     let broken_next_src = peterson_src.replace(
@@ -1561,7 +1563,9 @@ fn test_instance_refinement_peterson_lock_and_ewd840_td() {
     // violating `SyncTerminationDetection!Wakeup`'s precondition `active[i]`.
     let std_src = std::fs::read_to_string("benchmarks/specs/SyncTerminationDetection.tla")
         .expect("read SyncTerminationDetection.tla");
-    let ewd_src = std::fs::read_to_string("benchmarks/specs/EWD840.tla").expect("read EWD840.tla");
+    let ewd_src = std::fs::read_to_string("benchmarks/specs/EWD840.tla")
+        .expect("read EWD840.tla")
+        .replace("\r\n", "\n");
     std::fs::write(tmp_dir.join("SyncTerminationDetection.tla"), &std_src)
         .expect("write SyncTerminationDetection.tla");
     let broken_ewd_src = ewd_src.replace(

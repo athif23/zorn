@@ -1286,6 +1286,51 @@ impl<'a> Lowerer<'a> {
             self.process_init_conjunct(lhs)?;
             return self.process_init_conjunct(rhs);
         }
+        if matches!(expr, Expr::Binary { op: BinOp::Or, .. }) {
+            let mut disjuncts = Vec::new();
+            let mut stack = vec![expr];
+            while let Some(cur) = stack.pop() {
+                if let Expr::Binary {
+                    op: BinOp::Or,
+                    lhs,
+                    rhs,
+                } = cur
+                {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                } else {
+                    disjuncts.push(cur);
+                }
+            }
+            let mut live_branches: Vec<Vec<&Expr>> = Vec::new();
+            for d in disjuncts {
+                let mut conjs = Vec::new();
+                flatten_conjuncts(d, &mut conjs);
+                let mut dead = false;
+                let mut remaining = Vec::new();
+                for c in conjs {
+                    if let Ok(FlatExpr::BoolConst(b)) =
+                        self.lower_value_expr(c, &BTreeMap::new(), None, false)
+                    {
+                        if !b {
+                            dead = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    remaining.push(c);
+                }
+                if !dead {
+                    live_branches.push(remaining);
+                }
+            }
+            if live_branches.len() == 1 {
+                for c in &live_branches[0] {
+                    self.process_init_conjunct(c)?;
+                }
+                return Ok(());
+            }
+        }
         if let Expr::Ident(op_name) = expr {
             if let Some(def) = self.defs.get(op_name).copied() {
                 if def.params.is_empty() {
@@ -1508,7 +1553,7 @@ impl<'a> Lowerer<'a> {
                         schemas,
                     ));
                 }
-                let (ty, init_val) = self.infer_scalar_init(var_key, resolved)?;
+                let (ty, init_val) = self.infer_scalar_init(var_key, resolved, env)?;
                 let id = self.vars.len();
                 self.vars.push(FlatVar {
                     id,
@@ -1521,7 +1566,7 @@ impl<'a> Lowerer<'a> {
                 Ok(VarLayout::Scalar(id))
             }
             other => {
-                let (ty, init_val) = self.infer_scalar_init(var_key, other)?;
+                let (ty, init_val) = self.infer_scalar_init(var_key, other, env)?;
                 let id = self.vars.len();
                 self.vars.push(FlatVar {
                     id,
@@ -1761,10 +1806,11 @@ impl<'a> Lowerer<'a> {
                 vec![FlatExpr::BoolConst(false), FlatExpr::BoolConst(true)],
             )),
             Expr::SetEnum(elems) if !elems.is_empty() => {
-                let (ty, _) = self.infer_scalar_init(var_key, &elems[0])?;
+                let empty_env = BTreeMap::new();
+                let (ty, _) = self.infer_scalar_init(var_key, &elems[0], &empty_env)?;
                 let mut choices = Vec::with_capacity(elems.len());
                 for e in elems {
-                    let (_, val) = self.infer_scalar_init(var_key, e)?;
+                    let (_, val) = self.infer_scalar_init(var_key, e, &empty_env)?;
                     choices.push(val);
                 }
                 Ok((ty, choices))
@@ -1848,7 +1894,39 @@ impl<'a> Lowerer<'a> {
         &self,
         var_key: &str,
         expr: &Expr,
+        env: &BTreeMap<String, EnvVal>,
     ) -> Result<(ScalarType, FlatExpr), String> {
+        if let Expr::Ident(name) = expr {
+            if let Some(EnvVal::ModelElem(elem)) = env.get(name) {
+                if let Ok(v) = elem.parse::<u64>() {
+                    if self.enum_ty.enum_index(elem).is_none() {
+                        return Ok((
+                            ScalarType::UInt(self.opts.int_width),
+                            FlatExpr::BitVecConst {
+                                value: v,
+                                width: self.opts.int_width,
+                            },
+                        ));
+                    }
+                }
+                if let Some(idx) = self.enum_ty.enum_index(elem) {
+                    let width = self.enum_ty.bit_width();
+                    return Ok((
+                        self.enum_ty.clone(),
+                        FlatExpr::BitVecConst { value: idx, width },
+                    ));
+                }
+                if let Ok(v) = elem.parse::<u64>() {
+                    return Ok((
+                        ScalarType::UInt(self.opts.int_width),
+                        FlatExpr::BitVecConst {
+                            value: v,
+                            width: self.opts.int_width,
+                        },
+                    ));
+                }
+            }
+        }
         match expr {
             Expr::Bool(b) => Ok((ScalarType::Bool, FlatExpr::BoolConst(*b))),
             Expr::Int(v) => Ok((
@@ -2004,7 +2082,7 @@ impl<'a> Lowerer<'a> {
                         ));
                     }
                 }
-                if let Ok(fe) = self.lower_value_expr(other, &BTreeMap::new(), None, false) {
+                if let Ok(fe) = self.lower_value_expr(other, env, None, false) {
                     let ty = match &fe {
                         FlatExpr::Var(other_id) => self.vars[*other_id].ty.clone(),
                         FlatExpr::BoolConst(_) | FlatExpr::Not(_) => ScalarType::Bool,
@@ -2952,11 +3030,31 @@ impl<'a> Lowerer<'a> {
     ) -> Option<VarLayout> {
         match expr {
             Expr::Ident(name) => {
+                if let Some(EnvVal::LocalOp(d)) = env.get(name) {
+                    if d.params.is_empty() {
+                        let mut next_env = env.clone();
+                        next_env.remove(name);
+                        return self.resolve_static_layout(&d.body, &next_env);
+                    }
+                }
+                if let Some(EnvVal::Expr(e)) = env.get(name) {
+                    let mut next_env = env.clone();
+                    next_env.remove(name);
+                    return self.resolve_static_layout(e, &next_env);
+                }
                 let v = match env.get(name) {
                     Some(EnvVal::VarRef(vr)) => vr.as_str(),
                     _ => name.as_str(),
                 };
-                self.layouts.get(v).cloned()
+                if let Some(l) = self.layouts.get(v) {
+                    return Some(l.clone());
+                }
+                if let Some(def) = self.defs.get(name) {
+                    if def.params.is_empty() {
+                        return self.resolve_static_layout(&def.body, env);
+                    }
+                }
+                None
             }
             Expr::Prime(name) => self.layouts.get(name).cloned(),
             Expr::FieldAccess { base, field } => {
@@ -3652,8 +3750,19 @@ impl<'a> Lowerer<'a> {
                 _ => None,
             },
             Expr::Range { lo, hi } => {
-                let l = eval_const_u64(lo, &self.constants)?;
-                let h = eval_const_u64(hi, &self.constants)?;
+                let eval_bound = |e: &Expr| -> Option<u64> {
+                    if let Some(v) = eval_const_u64(e, &self.constants) {
+                        return Some(v);
+                    }
+                    if let Ok(FlatExpr::BitVecConst { value, .. }) =
+                        self.lower_value_expr(e, env, None, false)
+                    {
+                        return Some(value);
+                    }
+                    None
+                };
+                let l = eval_bound(lo)?;
+                let h = eval_bound(hi)?;
                 if h >= l && (h - l) <= 64 {
                     Some((l..=h).map(|x| x.to_string()).collect())
                 } else {
@@ -4286,7 +4395,23 @@ impl<'a> Lowerer<'a> {
                     )?;
                     Ok(LayoutVal::Scalar(new_fe))
                 }
-                _ => self.lower_layout_expr(val_expr, template, env, allow_next),
+                _ => {
+                    if matches!(val_expr, Expr::At) {
+                        return Ok(cur.clone());
+                    }
+                    if let Expr::FuncExcept { base, updates } = val_expr {
+                        if matches!(base.as_ref(), Expr::At) {
+                            let mut next = cur.clone();
+                            for (u_steps, u_val) in updates {
+                                next = self.apply_except_steps(
+                                    &next, template, u_steps, u_val, env, allow_next,
+                                )?;
+                            }
+                            return Ok(next);
+                        }
+                    }
+                    self.lower_layout_expr(val_expr, template, env, allow_next)
+                }
             };
         }
 
@@ -4633,6 +4758,19 @@ impl<'a> Lowerer<'a> {
                             Some(EnvVal::SignedIntVal(n)) => Some(n.to_string()),
                             _ => None,
                         };
+                    }
+                }
+                None
+            }
+            Expr::Choose { var, domain, body } => {
+                let elems = self.try_expand_static_set_with_env(domain, env)?;
+                for e in elems {
+                    let mut child_env = env.clone();
+                    child_env.insert(var.clone(), EnvVal::ModelElem(e.clone()));
+                    if let Ok(FlatExpr::BoolConst(true)) =
+                        self.lower_value_expr(body, &child_env, None, false)
+                    {
+                        return Some(e);
                     }
                 }
                 None
@@ -5170,8 +5308,54 @@ impl<'a> Lowerer<'a> {
                     }
                 }
 
-                // Constant function operator (e.g. `Owner[w]` where `Owner == [w \in Workspaces |-> ...]`)
+                // Tuple indexing: `<<a, b>>[1]` -> `a`
+                if let Expr::Tuple(elems) = func.as_ref() {
+                    if let Ok(FlatExpr::BitVecConst { value: idx, .. }) =
+                        self.lower_value_expr(arg, env, at_val, allow_next)
+                    {
+                        let i = idx as usize;
+                        if i >= 1 && i <= elems.len() {
+                            return self.lower_value_expr_with_hint(
+                                &elems[i - 1],
+                                env,
+                                at_val,
+                                allow_next,
+                                set_hint,
+                            );
+                        }
+                    }
+                }
+
+                // Local LET / param alias to a function, tuple, or expression
                 if let Expr::Ident(fname) = func.as_ref() {
+                    if let Some(EnvVal::LocalOp(d)) = env.get(fname) {
+                        if d.params.is_empty() {
+                            let mut next_env = env.clone();
+                            next_env.remove(fname);
+                            let rewritten = Expr::FuncApp {
+                                func: Box::new(d.body.clone()),
+                                arg: arg.clone(),
+                            };
+                            if let Ok(v) = self.lower_value_expr_with_hint(
+                                &rewritten, &next_env, at_val, allow_next, set_hint,
+                            ) {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    if let Some(EnvVal::Expr(e)) = env.get(fname) {
+                        let mut next_env = env.clone();
+                        next_env.remove(fname);
+                        let rewritten = Expr::FuncApp {
+                            func: Box::new(e.clone()),
+                            arg: arg.clone(),
+                        };
+                        if let Ok(v) = self.lower_value_expr_with_hint(
+                            &rewritten, &next_env, at_val, allow_next, set_hint,
+                        ) {
+                            return Ok(v);
+                        }
+                    }
                     if !self.layouts.contains_key(fname) {
                         if let Some(def) = self.defs.get(fname) {
                             if def.params.is_empty() {
@@ -7243,9 +7427,27 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Case 1b: scalar Enum / OptInt / SInt membership in a static finite set.
+        // Case 1a: static set membership in a SetOfSets constant (e.g. `{m, n} \in Edges`)
+        if let Expr::Ident(name) = resolved_rhs {
+            if let Some(ConstValue::SetOfSets(sets)) = self.constants.get(name) {
+                if let Some(lhs_elems) = self.try_expand_static_set_with_env(lhs, env) {
+                    let lhs_set: BTreeSet<&str> = lhs_elems.iter().map(|s| s.as_str()).collect();
+                    let found = sets.iter().any(|s| {
+                        let rhs_set: BTreeSet<&str> = s.iter().map(|e| e.as_str()).collect();
+                        rhs_set == lhs_set
+                    });
+                    return Ok(FlatExpr::BoolConst(found));
+                }
+            }
+        }
+
+        // Case 1b: static element in static finite set (e.g. `self \in SlushQueryProcess`),
+        // or scalar Enum / OptInt / SInt membership in a static finite set.
         if let Some(elems) = self.try_expand_static_set_with_env(resolved_rhs, env) {
-            if self.try_resolve_static_elem(lhs, env).is_none() && !elems.is_empty() {
+            if let Some(lhs_elem) = self.try_resolve_static_elem(lhs, env) {
+                return Ok(FlatExpr::BoolConst(elems.contains(&lhs_elem)));
+            }
+            if !elems.is_empty() {
                 if let Some(VarLayout::Scalar(id)) = self.resolve_static_layout(lhs, env) {
                     if matches!(
                         self.vars[id].ty,
@@ -8728,8 +8930,10 @@ fn scan_value_model_set_uses(
             lhs,
             rhs,
         } => {
-            if matches!(lhs.as_ref(), Expr::Prime(_))
-                || matches!(lhs.as_ref(), Expr::Ident(v) if vars.contains(v.as_str()))
+            if matches!(
+                lhs.as_ref(),
+                Expr::Prime(_) | Expr::FuncApp { .. } | Expr::FieldAccess { .. }
+            ) || matches!(lhs.as_ref(), Expr::Ident(v) if vars.contains(v.as_str()))
             {
                 if let Expr::Ident(id) = rhs.as_ref() {
                     if let Some(sname) = bound_domains.get(id) {
@@ -8737,8 +8941,10 @@ fn scan_value_model_set_uses(
                     }
                 }
             }
-            if matches!(rhs.as_ref(), Expr::Prime(_))
-                || matches!(rhs.as_ref(), Expr::Ident(v) if vars.contains(v.as_str()))
+            if matches!(
+                rhs.as_ref(),
+                Expr::Prime(_) | Expr::FuncApp { .. } | Expr::FieldAccess { .. }
+            ) || matches!(rhs.as_ref(), Expr::Ident(v) if vars.contains(v.as_str()))
             {
                 if let Expr::Ident(id) = lhs.as_ref() {
                     if let Some(sname) = bound_domains.get(id) {
@@ -8848,6 +9054,13 @@ fn scan_value_model_set_uses(
             } else {
                 None
             };
+            if matches!(expr, Expr::FuncConstruct { .. }) {
+                if let Expr::Ident(id) = body.as_ref() {
+                    if let Some(sname) = bound_domains.get(id) {
+                        used_sets.insert(sname.clone());
+                    }
+                }
+            }
             scan_value_model_set_uses(
                 body,
                 vars,

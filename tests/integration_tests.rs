@@ -2599,3 +2599,96 @@ INVARIANT NoX1
         other => panic!("Expected NoX1 failure, got {:?}", other),
     }
 }
+
+#[test]
+fn test_fairness_tuples_bullet_implies_let_record_alias_and_static_init_or() {
+    let tla = r#"
+---- MODULE Commit5Features ----
+EXTENDS Naturals
+CONSTANTS Nodes, SubNodes, Flag
+VARIABLES mom, rec, pc, mode, buf
+
+LastIndex == 1
+ProcSet == Nodes
+Apply(x, P(_)) == P(x)
+
+Init ==
+    /\ mom = [n \in Nodes |-> n]
+    /\ rec = [n \in Nodes |-> [flag |-> FALSE]]
+    /\ pc = [self \in ProcSet |-> CASE self \in SubNodes -> "A"
+                                    [] OTHER -> "B"]
+    /\ buf = [i \in 0..LastIndex |-> 0]
+    /\ \/ Flag /\ mode \in {"on", "off"}
+       \/ ~Flag /\ mode = "off"
+
+Toggle(p) ==
+    LET pState == rec[p]
+        pair == <<buf[0], buf[1]>>
+    IN  /\ ~pState.flag
+        /\ pair[1] = 0
+        /\ rec' = [rec EXCEPT ![p] = [@ EXCEPT !.flag = TRUE]]
+        /\ UNCHANGED <<mom, pc, mode, buf>>
+
+Next == \E p \in Nodes : Toggle(p)
+
+Spec == Init /\ [][Next]_<<mom, rec, pc, mode, buf>> /\ WF_<<mom, rec, pc, mode, buf>>(Next)
+
+SafeInv ==
+    /\ \A n \in Nodes :
+        /\ /\ n \in SubNodes
+           /\ pc[n] = "A"
+           => mom[n] = n
+    /\ mode = "off"
+
+NoFlagTrue == \A n \in Nodes : ~rec[n].flag
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    Nodes = {n1, n2}
+    SubNodes = {n1}
+    Flag = FALSE
+SPECIFICATION Spec
+INVARIANT SafeInv
+CHECK_DEADLOCK FALSE
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    // rec[n1].flag and rec[n2].flag each toggle FALSE -> TRUE => 4 states
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        enable_por: false,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 4),
+        other => panic!(
+            "Expected Commit5Features ExhaustiveSafe(4), got {:?}",
+            other
+        ),
+    }
+
+    let cfg_bug = "\
+CONSTANTS
+    Nodes = {n1, n2}
+    SubNodes = {n1}
+    Flag = FALSE
+SPECIFICATION Spec
+INVARIANT SafeInv
+INVARIANT NoFlagTrue
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("Expected NoFlagTrue failure, got {:?}", other),
+    }
+}

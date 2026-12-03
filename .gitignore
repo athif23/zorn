@@ -3,5 +3,6 @@
 *.btor2
 *.profraw
 HANDOFF.md
+RESEARCH.md
 .DS_Store
 Thumbs.db

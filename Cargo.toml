@@ -9,7 +9,7 @@ repository = "https://github.com/athif23/zorn"
 description = "Fast, zero-dependency TLA+ compiler and verification engine (bit-packed parallel BFS, liveness, POR, and BTOR2/IC3)"
 keywords = ["tla", "model-checker", "formal-verification", "btor2", "ic3"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/", "AGENTS.md", "HANDOFF.md"]
+exclude = [".github/", "AGENTS.md", "HANDOFF.md", "RESEARCH.md"]
 
 [dependencies]
 # Intentionally zero external dependencies for fast, offline, cross-platform builds.

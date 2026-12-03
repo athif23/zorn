@@ -4,7 +4,8 @@ Guidelines for coding agents working in Zorn.
 
 ## Pointers
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing the IR, lowering passes, bytecode VM, parallel BFS, liveness SCC checker, POR, or BTOR2 emitter.
-- If a local `HANDOFF.md` exists (gitignored), read it at session start and update it in place when active milestones or open decisions change.
+- If a local `HANDOFF.md` exists (gitignored), read it at session start and update it in place when active milestones or open decisions change (keep it concise, under ~60 lines).
+- If a local `RESEARCH.md` exists (gitignored), check it before starting competitor, performance, corpus coverage, or architectural investigations so past research is not repeated. Whenever a session completes a significant benchmark, corpus sweep, or architectural deep dive, append a concise dated entry to `RESEARCH.md` with exact numbers, tradeoffs, and the conversation session ID for deeper transcript lookups.
 
 ## Core Invariants
 - **Standard TLA+ compatibility:** Every `.tla` and `.cfg` accepted by Zorn must remain valid standard TLA+ in TLC. Infer types and bounds statically from `Init`, `CONSTANTS`, and AST usage rather than inventing custom syntax or mandatory annotations.

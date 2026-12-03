@@ -26,6 +26,16 @@ pub fn is_builtin_module(name: &str) -> bool {
             | "Randomization"
             | "Json"
             | "IOUtils"
+            | "Functions"
+            | "FiniteSetsExt"
+            | "SequencesExt"
+            | "Folds"
+            | "TLCExt"
+            | "Bitwise"
+            | "Relation"
+            | "Graphs"
+            | "UndirectedGraphs"
+            | "BagsExt"
     )
 }
 
@@ -49,7 +59,8 @@ fn resolve_recursive(
     let mut extended_defs = Vec::new();
 
     for ext in ext_names {
-        if is_builtin_module(&ext) {
+        let local_exists = search_dir.join(format!("{}.tla", ext)).exists();
+        if !local_exists && is_builtin_module(&ext) {
             continue;
         }
         if !stack.insert(ext.clone()) {
@@ -223,6 +234,7 @@ fn expr_mentions_any(
         | Expr::Domain(x)
         | Expr::BigUnion(x)
         | Expr::Enabled(x)
+        | Expr::Always(x)
         | Expr::AlwaysEventually(x)
         | Expr::Eventually(x) => expr_mentions_any(x, state_vars, dep_ops),
         Expr::Unary { expr: x, .. } => expr_mentions_any(x, state_vars, dep_ops),
@@ -287,6 +299,7 @@ fn expr_mentions_any(
                 .any(|d| expr_mentions_any(&d.body, state_vars, dep_ops))
                 || expr_mentions_any(body, state_vars, dep_ops)
         }
+        Expr::Lambda { body, .. } => expr_mentions_any(body, state_vars, dep_ops),
         Expr::FuncExcept { base, updates } => {
             expr_mentions_any(base, state_vars, dep_ops)
                 || updates.iter().any(|(steps, v)| {
@@ -346,6 +359,7 @@ pub fn prime_expr(
             Expr::BigUnion(Box::new(prime_expr(x, state_vars, zero_arg_ops, bound)))
         }
         Expr::Enabled(x) => Expr::Enabled(Box::new(prime_expr(x, state_vars, zero_arg_ops, bound))),
+        Expr::Always(x) => Expr::Always(Box::new(prime_expr(x, state_vars, zero_arg_ops, bound))),
         Expr::AlwaysEventually(x) => {
             Expr::AlwaysEventually(Box::new(prime_expr(x, state_vars, zero_arg_ops, bound)))
         }
@@ -535,6 +549,22 @@ pub fn prime_expr(
                 body: Box::new(nb),
             }
         }
+        Expr::Lambda { params, body } => {
+            let mut added = Vec::new();
+            for p in params {
+                if bound.insert(p.clone()) {
+                    added.push(p.clone());
+                }
+            }
+            let nb = prime_expr(body, state_vars, zero_arg_ops, bound);
+            for p in added {
+                bound.remove(&p);
+            }
+            Expr::Lambda {
+                params: params.clone(),
+                body: Box::new(nb),
+            }
+        }
         Expr::FuncExcept { base, updates } => Expr::FuncExcept {
             base: Box::new(prime_expr(base, state_vars, zero_arg_ops, bound)),
             updates: updates
@@ -653,6 +683,14 @@ fn instantiate_expr(
             bound,
         ))),
         Expr::Enabled(x) => Expr::Enabled(Box::new(instantiate_expr(
+            x,
+            subst,
+            op_rename,
+            outer_vars,
+            outer_zero_arg_ops,
+            bound,
+        ))),
+        Expr::Always(x) => Expr::Always(Box::new(instantiate_expr(
             x,
             subst,
             op_rename,
@@ -1093,6 +1131,29 @@ fn instantiate_expr(
             }
             Expr::Let {
                 defs: new_defs,
+                body: Box::new(nb),
+            }
+        }
+        Expr::Lambda { params, body } => {
+            let mut added = Vec::new();
+            for p in params {
+                if bound.insert(p.clone()) {
+                    added.push(p.clone());
+                }
+            }
+            let nb = instantiate_expr(
+                body,
+                subst,
+                op_rename,
+                outer_vars,
+                outer_zero_arg_ops,
+                bound,
+            );
+            for p in added {
+                bound.remove(&p);
+            }
+            Expr::Lambda {
+                params: params.clone(),
                 body: Box::new(nb),
             }
         }

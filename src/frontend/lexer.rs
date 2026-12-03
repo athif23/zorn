@@ -73,6 +73,7 @@ pub enum TokenKind {
     ColonGt,           // :>
     TemporalExists,    // \EE
     TemporalForall,    // \AA
+    Lambda,            // LAMBDA
     UserInfix(String), // \prec, \preceq, \cdot, etc.
     Prime,             // '
     Bang,              // !
@@ -396,6 +397,16 @@ fn tokenize_inner(input: &str, skip_preamble: bool) -> Result<Vec<Token>, String
             });
             continue;
         }
+        if c == '+' && i + 1 < n && chars[i + 1] == '+' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::UserInfix("++".to_string()),
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
         if c == '@' && i + 1 < n && chars[i + 1] == '@' {
             i += 2;
             col += 2;
@@ -544,13 +555,26 @@ fn tokenize_inner(input: &str, skip_preamble: bool) -> Result<Vec<Token>, String
             continue;
         }
 
-        // Integer literal
+        // Integer literal (or TLA+ identifier starting with digits, e.g. `2PCwithBTM`)
         if c.is_ascii_digit() {
             let mut num = String::new();
             while i < n && chars[i].is_ascii_digit() {
                 num.push(chars[i]);
                 i += 1;
                 col += 1;
+            }
+            if i < n && (chars[i].is_ascii_alphabetic() || chars[i] == '_') {
+                while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    num.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Ident(num),
+                    line: start_line,
+                    col: start_col,
+                });
+                continue;
             }
             let val = num.parse::<u64>().map_err(|e| {
                 format!(
@@ -600,6 +624,7 @@ fn tokenize_inner(input: &str, skip_preamble: bool) -> Result<Vec<Token>, String
                 "INSTANCE" => TokenKind::Instance,
                 "LOCAL" => TokenKind::Local,
                 "RECURSIVE" => TokenKind::Recursive,
+                "LAMBDA" => TokenKind::Lambda,
                 _ => TokenKind::Ident(ident),
             };
             tokens.push(Token {

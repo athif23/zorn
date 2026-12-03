@@ -654,6 +654,7 @@ pub struct NativeEngine<'a> {
     inv_prog: ProgSlice,
     init_prop_progs: Vec<(String, ProgSlice)>,
     action_prop_progs: Vec<(String, ProgSlice)>,
+    init_constraint_prog: ProgSlice,
     constraint_prog: ProgSlice,
     action_constraint_prog: ProgSlice,
     wf_groups: Vec<Vec<CompiledAction>>,
@@ -685,6 +686,10 @@ impl<'a> NativeEngine<'a> {
             let prog = compile_expr_to_slice(prop, &mut code);
             action_prop_progs.push((name.clone(), prog));
         }
+        let init_constraint_prog = match &sys.init_constraint {
+            Some(c) => compile_expr_to_slice(c, &mut code),
+            None => ProgSlice { start: 0, len: 0 },
+        };
         let constraint_prog = match &sys.state_constraint {
             Some(c) => compile_expr_to_slice(c, &mut code),
             None => ProgSlice { start: 0, len: 0 },
@@ -840,6 +845,7 @@ impl<'a> NativeEngine<'a> {
             inv_prog,
             init_prop_progs,
             action_prop_progs,
+            init_constraint_prog,
             constraint_prog,
             action_constraint_prog,
             wf_groups,
@@ -1735,6 +1741,11 @@ impl<'a> NativeEngine<'a> {
                 }
                 states = expanded;
             }
+        }
+        if !self.init_constraint_prog.is_empty() {
+            states.retain(|s| {
+                self.eval_prog(self.init_constraint_prog, s.as_slice(), None, &empty_inputs) != 0
+            });
         }
         if !self.constraint_prog.is_empty() {
             states.retain(|s| {

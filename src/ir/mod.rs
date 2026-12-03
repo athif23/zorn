@@ -197,6 +197,8 @@ pub struct FlatSystem {
     pub init_properties: Vec<(String, FlatExpr)>,
     /// Two-state safety properties `[][P(s, s')]_vars` (including refinement `[][M!Next]_M!vars`).
     pub action_properties: Vec<(String, FlatExpr)>,
+    /// Optional initial-state filter predicate from extra boolean conjuncts in `Init`.
+    pub init_constraint: Option<FlatExpr>,
     /// Optional state-space filter predicate from `.cfg` `CONSTRAINT` / `CONSTRAINTS`.
     pub state_constraint: Option<FlatExpr>,
     /// Optional transition filter predicate from `.cfg` `ACTION_CONSTRAINT` / `ACTION_CONSTRAINTS`.

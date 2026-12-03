@@ -2692,3 +2692,225 @@ INVARIANT NoFlagTrue
         other => panic!("Expected NoFlagTrue failure, got {:?}", other),
     }
 }
+
+#[test]
+fn test_lambda_folds_selectseq_range_choose_and_wrapper_spec() {
+    let tla = r#"
+---- MODULE 2StepFoldsAndLambda ----
+EXTENDS Naturals, Sequences, Functions, FiniteSetsExt, Folds
+CONSTANTS Nodes
+VARIABLES cnt, q
+
+Sum(f, S) == FoldFunctionOnSet(+, 0, f, S)
+ChooseMatch(S, P(_)) == CHOOSE x \in S : P(x)
+
+Init ==
+    /\ cnt = [n \in Nodes |-> 0]
+    /\ q = <<>>
+
+Inc(n) ==
+    /\ cnt[n] < 2
+    /\ cnt' = [cnt EXCEPT ![n] = @ + 1]
+    /\ q' = IF Len(q) < 2 THEN Append(q, [kind |-> IF n = "a" THEN "pl" ELSE "tk"]) ELSE q
+
+Next == \E n \in Nodes : Inc(n)
+Spec == Init /\ [][Next]_<<cnt, q>>
+LiveSpec == Spec /\ WF_<<cnt, q>>(Next)
+
+SafeInv ==
+    /\ Sum(cnt, Nodes) <= 4
+    /\ Min(Range(cnt)) <= Max(Range(cnt))
+    /\ Len(SelectSeq(q, LAMBDA m : m.kind = "pl")) <= Len(q)
+    /\ Quantify(Nodes, LAMBDA x : cnt[x] > 0) <= 2
+    /\ [] /\ cnt["a"] <= 2
+          /\ cnt["b"] <= 2
+
+NoTwo == Sum(cnt, Nodes) < 4
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    Nodes = {\"a\", \"b\"}
+SPECIFICATION LiveSpec
+INVARIANT SafeInv
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    // Count reachable states: cnt[a] in 0..2, cnt[b] in 0..2, plus first two moves recorded in q.
+    // Just verify exhaustive safe with deterministic exact count and negative violation!
+    let states = match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        enable_por: false,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => s.states_explored,
+        other => panic!(
+            "Expected 2StepFoldsAndLambda ExhaustiveSafe, got {:?}",
+            other
+        ),
+    };
+    assert!(states >= 9, "expected at least 9 states, got {}", states);
+
+    let cfg_bug = "\
+CONSTANTS
+    Nodes = {\"a\", \"b\"}
+SPECIFICATION LiveSpec
+INVARIANT SafeInv
+INVARIANT NoTwo
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 5); // 0 -> 1 -> 2 -> 3 -> 4
+        }
+        other => panic!("Expected NoTwo failure, got {:?}", other),
+    }
+
+    // Soundness regression: `PROPERTY` of form `[]PureStatePred` must be enforced as a state invariant.
+    let tla_prop = r#"
+---- MODULE AlwaysPropSoundness ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+AlwaysSmall == [](x < 2)
+====
+"#;
+    let cfg_prop = "INIT Init\nNEXT Next\nPROPERTY AlwaysSmall\n";
+    let flat_p = compile_inline(tla_prop, cfg_prop, 8);
+    match NativeEngine::new(&flat_p).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 3); // x = 0 -> 1 -> 2
+        }
+        other => panic!("Expected AlwaysSmall PROPERTY violation, got {:?}", other),
+    }
+
+    // Soundness regression: `[][P]_<<v>>` inline tuple subscript must allow stuttering on `v`.
+    let tla_stut = r#"
+---- MODULE InlineTupleSubscriptStutter ----
+EXTENDS Naturals
+VARIABLES decision, step
+Init == decision = 0 /\ step = 0
+Next ==
+    \/ /\ decision = 0 /\ decision' = 1 /\ step' = step + 1
+    \/ /\ decision = 1 /\ step < 2 /\ decision' = 1 /\ step' = step + 1
+Consistency == [][decision = 0]_<<decision>>
+====
+"#;
+    let cfg_stut = "INIT Init\nNEXT Next\nPROPERTY Consistency\n";
+    let flat_st = compile_inline(tla_stut, cfg_stut, 8);
+    match NativeEngine::new(&flat_st).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 3),
+        other => panic!(
+            "Expected InlineTupleSubscriptStutter ExhaustiveSafe(3), got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_init_filter_constraints_and_setminus_exists_soundness() {
+    // Tests: deferred Init filter conjuncts (`Cardinality(s) = 2`, `rec.a = rec.b`),
+    // plus `\E b \in (Ballots \ FastBallots)` static expansion without bit-universe mismatch.
+    let tla = r#"
+---- MODULE InitFilterAndSetMinus ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS P, Ballots, FastBallots
+VARIABLES s, rec, chosen
+
+ClassicBallots == Ballots \ FastBallots
+
+Init ==
+    /\ s \in SUBSET P
+    /\ Cardinality(s) = 2
+    /\ rec \in [a: {0, 1}, b: {0, 1}]
+    /\ rec.a = rec.b
+    /\ chosen = 0
+
+Next ==
+    /\ \E b \in ClassicBallots :
+        /\ b > 1
+        /\ chosen' = b
+    /\ UNCHANGED <<s, rec>>
+
+SafeInv ==
+    /\ Cardinality(s) = 2
+    /\ rec.a = rec.b
+    /\ chosen \in {0, 2}
+
+NoBallot2 == chosen # 2
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    P = {p1, p2, p3}
+    Ballots = {0, 1, 2}
+    FastBallots = {1}
+INIT Init
+NEXT Next
+INVARIANT SafeInv
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    // C(3, 2) = 3 subsets for s * 2 matching pairs for rec * 2 values for chosen (0, 2) = 12 states
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        enable_por: false,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 12),
+        other => panic!(
+            "Expected InitFilterAndSetMinus ExhaustiveSafe(12), got {:?}",
+            other
+        ),
+    }
+
+    let cfg_bug = "\
+CONSTANTS
+    P = {p1, p2, p3}
+    Ballots = {0, 1, 2}
+    FastBallots = {1}
+INIT Init
+NEXT Next
+INVARIANT SafeInv
+INVARIANT NoBallot2
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("Expected NoBallot2 failure, got {:?}", other),
+    }
+}

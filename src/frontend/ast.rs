@@ -59,6 +59,7 @@ pub enum BinOp {
 pub enum UnOp {
     Not,
     Neg,
+    Prime,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +103,7 @@ pub enum Expr {
     },
     BigUnion(Box<Expr>),
     Enabled(Box<Expr>),
+    Always(Box<Expr>),
     AlwaysEventually(Box<Expr>),
     Eventually(Box<Expr>),
     FieldAccess {
@@ -136,6 +138,10 @@ pub enum Expr {
     },
     Let {
         defs: Vec<OpDef>,
+        body: Box<Expr>,
+    },
+    Lambda {
+        params: Vec<String>,
         body: Box<Expr>,
     },
     Exists {

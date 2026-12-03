@@ -1,3 +1,5 @@
+mod lockfree;
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1728,6 +1730,19 @@ impl<'a> NativeEngine<'a> {
     }
 
     pub fn check(&self, opts: &NativeOptions) -> NativeOutcome {
+        if self.num_words == 1 && self.packed_bits <= 63 && self.sys.inputs.is_empty() {
+            let want_liveness = opts.check_liveness && !self.liveness.is_empty() && !opts.low_mem;
+            let use_symmetry = opts.enable_symmetry && self.symmetry.is_some() && !want_liveness;
+            if opts.low_mem {
+                return self.run_bfs_low_mem_u64(opts, use_symmetry);
+            }
+            let use_por = self.should_use_por(opts, want_liveness, use_symmetry);
+            if want_liveness {
+                return self.run_bfs_with_liveness_u64(opts);
+            } else if !use_por && opts.workers > 1 {
+                return self.run_bfs_parallel_u64(opts, use_symmetry);
+            }
+        }
         match self.num_words {
             1 => self.dispatch_check::<[u64; 1]>(opts),
             2 => self.dispatch_check::<[u64; 2]>(opts),
@@ -4422,13 +4437,27 @@ fn eval_expr_upper_bound(
                 _ => None,
             },
             FlatBinOp::Add => {
-                let a = eval_expr_upper_bound(lhs, bounds, guard_bounds, orig_mask)?;
-                let b = eval_expr_upper_bound(rhs, bounds, guard_bounds, orig_mask)?;
-                let sum = a.checked_add(b)?;
-                if sum <= orig_mask {
+                // Fast-jump guard-bounded increments (e.g. `x < 139 /\ x' = x + 1`) directly
+                // to `guard_hi + c` in 1 iteration instead of climbing 1-by-1 past `max_iters`.
+                let fast_guard_add = match (lhs.as_ref(), rhs.as_ref()) {
+                    (FlatExpr::Var(id), FlatExpr::BitVecConst { value: c, .. })
+                    | (FlatExpr::BitVecConst { value: c, .. }, FlatExpr::Var(id)) => guard_bounds
+                        .and_then(|gb| gb.get(*id).and_then(|&(_, hi)| hi))
+                        .and_then(|hi| hi.checked_add(*c))
+                        .filter(|&sum| sum <= orig_mask),
+                    _ => None,
+                };
+                if let Some(sum) = fast_guard_add {
                     Some(sum)
                 } else {
-                    None
+                    let a = eval_expr_upper_bound(lhs, bounds, guard_bounds, orig_mask)?;
+                    let b = eval_expr_upper_bound(rhs, bounds, guard_bounds, orig_mask)?;
+                    let sum = a.checked_add(b)?;
+                    if sum <= orig_mask {
+                        Some(sum)
+                    } else {
+                        None
+                    }
                 }
             }
             FlatBinOp::Sub => match (lhs.as_ref(), rhs.as_ref()) {

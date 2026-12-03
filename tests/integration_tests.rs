@@ -2111,3 +2111,96 @@ Inv == x < 5
     let bank_eng = NativeEngine::new(&bank_flat);
     assert_eq!(bank_eng.packed_bits(), bank_flat.total_state_bits());
 }
+
+#[test]
+fn test_lockfree_u64_mid_level_grow_and_zero_state_parity() {
+    // 140 x 140 = 19,600 states starting at (0, 0) == 0u64, packed into 16 bits (1 word).
+    // Exceeds AtomicU64Set / AtomicU64IdMap initial resize threshold (~9,830), exercising
+    // cooperative mid-level table growth and resume across parallel, low-mem, and liveness BFS.
+    let tla = r#"
+---- MODULE LockFreeGrid ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+IncX == x < 139 /\ x' = x + 1 /\ UNCHANGED y
+IncY == y < 139 /\ y' = y + 1 /\ UNCHANGED x
+Reset == x = 139 /\ y = 139 /\ x' = 0 /\ y' = 0
+Next == IncX \/ IncY \/ Reset
+Spec == Init /\ [][Next]_vars /\ WF_vars(IncX) /\ WF_vars(IncY) /\ WF_vars(Reset)
+SafeInv == x <= 139 /\ y <= 139
+BuggyInv == ~(x = 120 /\ y = 120)
+AlwaysReset == []<>(x = 0 /\ y = 0)
+====
+"#;
+    let cfg_safe = "\
+SPECIFICATION Spec
+INVARIANT SafeInv
+PROPERTY AlwaysReset
+";
+    let flat = compile_inline(tla, cfg_safe, 64);
+    let eng = NativeEngine::new(&flat);
+    assert_eq!(eng.packed_bits(), 16);
+    assert_eq!(eng.num_words(), 1);
+
+    // Parallel safety BFS
+    match eng.check(&NativeOptions {
+        workers: 4,
+        check_liveness: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 140 * 140),
+        other => panic!("Expected parallel ExhaustiveSafe(19600), got {:?}", other),
+    }
+
+    // Low-mem BFS
+    match eng.check(&NativeOptions {
+        workers: 4,
+        low_mem: true,
+        check_liveness: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 140 * 140),
+        other => panic!("Expected low-mem ExhaustiveSafe(19600), got {:?}", other),
+    }
+
+    // Parallel liveness BFS (AtomicU64IdMap grow + CSR + Tarjan SCC)
+    match eng.check(&NativeOptions {
+        workers: 4,
+        check_liveness: true,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 140 * 140),
+        other => panic!("Expected liveness ExhaustiveSafe(19600), got {:?}", other),
+    }
+
+    // Negative: invariant violation discovered AFTER table grow (depth 240: 120 + 120)
+    let cfg_buggy = "\
+SPECIFICATION Spec
+INVARIANT BuggyInv
+PROPERTY AlwaysReset
+";
+    let flat_b = compile_inline(tla, cfg_buggy, 64);
+    let eng_b = NativeEngine::new(&flat_b);
+    for (low_mem, check_liveness) in [(false, false), (true, false), (false, true)] {
+        match eng_b.check(&NativeOptions {
+            workers: 4,
+            low_mem,
+            check_liveness,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::Unsafe {
+                violated_property,
+                trace,
+                ..
+            } => {
+                assert_eq!(violated_property, "INVARIANT");
+                assert_eq!(trace.len(), 241); // depth 0..=240
+            }
+            other => panic!(
+                "Expected post-grow INVARIANT failure (low_mem={}, live={}), got {:?}",
+                low_mem, check_liveness, other
+            ),
+        }
+    }
+}

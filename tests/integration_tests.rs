@@ -2286,3 +2286,84 @@ CHECK_DEADLOCK FALSE
         other => panic!("Expected NotAllDone violation at depth 8, got {:?}", other),
     }
 }
+
+#[test]
+fn test_standard_tla_lexer_aliases_func_def_infix_and_preamble() {
+    // Tests: prose before `---- MODULE`, nested `(* ... *)` comments, `\leq`/`\geq`/`\neg`,
+    // `~ /\ ...` bulleted negation, `s \o <<x>>`, `2 ^ N`, `f[x, y \in S] == ...`,
+    // `a \prec b == ...`, `[@ EXCEPT ...]`, and higher-order `CONSTANTS F(_, _)`.
+    let tla = r#"
+Prose before module header with URL https://example.com/foo/bar and symbols ; ^ /
+---- MODULE SyntaxSweep ----
+EXTENDS Naturals, Sequences
+(* Outer (* nested comment *) still comment *)
+CONSTANTS N, IgnoredOp(_, _)
+VARIABLES q, pair, step
+a \prec b == a < b
+Dist[x, y \in 0..N] == IF x \geq y THEN x - y ELSE y - x
+Init ==
+    /\ q = <<>>
+    /\ pair = [a |-> 0, b |-> 0]
+    /\ step = 0
+Push ==
+    /\ Len(q) < N
+    /\ step \prec N
+    /\ q' = q \o <<step>>
+    /\ pair' = [pair EXCEPT !.a = step + 1]
+    /\ step' = step + 1
+BumpB ==
+    /\ ~ /\ pair.a = 0
+         /\ pair.b = 0
+    /\ pair.b \leq 1
+    /\ pair' = [pair EXCEPT !.b = @ + 1]
+    /\ UNCHANGED <<q, step>>
+Next == Push \/ BumpB
+SafeInv ==
+    /\ \neg (Len(q) > N)
+    /\ Dist[pair.a, 0] \leq 2 ^ N
+BuggyInv == Len(q) < N
+====
+Trailing prose after ====
+"#;
+    let cfg_safe = "\
+CONSTANTS N = 2
+INIT Init
+NEXT Next
+INVARIANT SafeInv
+CHECK_DEADLOCK FALSE
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert!(s.states_explored > 1),
+        other => panic!("Expected SyntaxSweep ExhaustiveSafe, got {:?}", other),
+    }
+
+    // Negative: BuggyInv fails when Len(q) == 2 (depth 2)
+    let cfg_bug = "\
+CONSTANTS N = 2
+INIT Init
+NEXT Next
+INVARIANT BuggyInv
+CHECK_DEADLOCK FALSE
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 3);
+        }
+        other => panic!("Expected SyntaxSweep BuggyInv failure, got {:?}", other),
+    }
+}

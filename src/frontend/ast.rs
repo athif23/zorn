@@ -43,6 +43,8 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
+    SeqConcat,
     In,
     NotIn,
     SetMinus,

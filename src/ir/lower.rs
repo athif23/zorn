@@ -3666,6 +3666,29 @@ impl<'a> Lowerer<'a> {
                 Err(format!("Unknown primed aggregate '{}'", name))
             }
 
+            Expr::Binary {
+                op: BinOp::SeqConcat,
+                lhs,
+                rhs,
+            } => {
+                if matches!(template, VarLayout::Seq { .. }) {
+                    if let Expr::Tuple(items) = rhs.as_ref() {
+                        let mut cur_expr = (**lhs).clone();
+                        for item in items {
+                            cur_expr = Expr::Call {
+                                name: "Append".to_string(),
+                                args: vec![cur_expr, item.clone()],
+                            };
+                        }
+                        return self.lower_layout_expr(&cur_expr, template, env, allow_next);
+                    }
+                }
+                Err(format!(
+                    "Unsupported sequence concatenation in aggregate expression: {:?}",
+                    expr
+                ))
+            }
+
             Expr::Call { name, args } => {
                 // Bounded Sequence built-ins: Append(s, elem), Tail(s)
                 if name == "Append" && args.len() == 2 {
@@ -4251,7 +4274,17 @@ impl<'a> Lowerer<'a> {
                 .and_then(|s| s.parse::<i128>().ok())
                 .map(|v| (-v).to_string()),
             Expr::Binary {
-                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
+                op: BinOp::SeqConcat,
+                lhs,
+                rhs,
+            } => {
+                let a = self.try_resolve_static_elem(lhs, env)?;
+                let b = self.try_resolve_static_elem(rhs, env)?;
+                Some(format!("{}{}", a, b))
+            }
+            Expr::Binary {
+                op:
+                    op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow),
                 lhs,
                 rhs,
             } => {
@@ -4267,6 +4300,10 @@ impl<'a> Lowerer<'a> {
                     BinOp::Add => a.checked_add(b)?,
                     BinOp::Sub => a.checked_sub(b)?,
                     BinOp::Mul => a.checked_mul(b)?,
+                    BinOp::Pow => {
+                        let exp = u32::try_from(b).ok()?;
+                        a.checked_pow(exp)?
+                    }
                     BinOp::Div => {
                         if b == 0 {
                             return None;
@@ -4789,6 +4826,26 @@ impl<'a> Lowerer<'a> {
                 if let Some(parent_layout) = self.resolve_static_layout(func, env) {
                     let parent_val =
                         self.lower_layout_expr(func, &parent_layout, env, allow_next)?;
+                    if let Expr::Tuple(targs) = arg.as_ref() {
+                        if targs.len() >= 2 {
+                            let mut cur_val = parent_val.clone();
+                            let mut ok = true;
+                            for ta in targs {
+                                match self.index_layout_val(&cur_val, ta, env, allow_next) {
+                                    Ok(next_v) => cur_val = next_v,
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                if let LayoutVal::Scalar(fe) = cur_val {
+                                    return Ok(fe);
+                                }
+                            }
+                        }
+                    }
                     let indexed = self.index_layout_val(&parent_val, arg, env, allow_next)?;
                     if let LayoutVal::Scalar(fe) = indexed {
                         return Ok(fe);
@@ -5548,6 +5605,17 @@ impl<'a> Lowerer<'a> {
                                 width: *aw,
                             });
                         }
+                        BinOp::Pow => {
+                            let val = if let Ok(exp) = u32::try_from(*b) {
+                                a.wrapping_pow(exp) & mask
+                            } else {
+                                0
+                            };
+                            return Ok(FlatExpr::BitVecConst {
+                                value: val,
+                                width: *aw,
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -6037,26 +6105,54 @@ impl<'a> Lowerer<'a> {
         at_val: Option<&FlatExpr>,
         allow_next: bool,
     ) -> Result<FlatExpr, String> {
-        if let Some(elem) = self.try_resolve_static_elem(arg, env) {
+        // Handle multi-arg application `f[a, b]` (parsed as `Tuple([a, b])`) on nested FuncConstruct.
+        let (head_arg, tail_arg): (&Expr, Option<Expr>) = match (arg, body) {
+            (Expr::Tuple(targs), Expr::FuncConstruct { .. }) if targs.len() >= 2 => {
+                let rest = if targs.len() == 2 {
+                    targs[1].clone()
+                } else {
+                    Expr::Tuple(targs[1..].to_vec())
+                };
+                (&targs[0], Some(rest))
+            }
+            _ => (arg, None),
+        };
+        let eval_body = |child_env: &BTreeMap<String, EnvVal>| -> Result<FlatExpr, String> {
+            if let (
+                Some(ref rest),
+                Expr::FuncConstruct {
+                    var: v2,
+                    domain: d2,
+                    body: b2,
+                },
+            ) = (&tail_arg, body)
+            {
+                self.lower_func_construct_app(v2, d2, b2, rest, child_env, at_val, allow_next)
+            } else {
+                self.lower_value_expr(body, child_env, at_val, allow_next)
+            }
+        };
+
+        if let Some(elem) = self.try_resolve_static_elem(head_arg, env) {
             let mut child_env = env.clone();
             child_env.insert(var.to_string(), EnvVal::ModelElem(elem));
-            return self.lower_value_expr(body, &child_env, at_val, allow_next);
+            return eval_body(&child_env);
         }
         if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
             if !elems.is_empty() {
-                let idx_flat = self.lower_value_expr(arg, env, at_val, allow_next)?;
+                let idx_flat = self.lower_value_expr(head_arg, env, at_val, allow_next)?;
                 let idx_w = idx_flat.width(&self.vars, &self.inputs);
                 let mut last_env = env.clone();
                 last_env.insert(
                     var.to_string(),
                     EnvVal::ModelElem(elems.last().unwrap().clone()),
                 );
-                let mut acc = self.lower_value_expr(body, &last_env, at_val, allow_next)?;
+                let mut acc = eval_body(&last_env)?;
                 let vw = acc.width(&self.vars, &self.inputs);
                 for elem in elems[..elems.len() - 1].iter().rev() {
                     let mut ce = env.clone();
                     ce.insert(var.to_string(), EnvVal::ModelElem(elem.clone()));
-                    let v = self.lower_value_expr(body, &ce, at_val, allow_next)?;
+                    let v = eval_body(&ce)?;
                     let ev = self.elem_to_u64(elem)?;
                     let cond = FlatExpr::Binary {
                         op: FlatBinOp::Eq,
@@ -7650,6 +7746,7 @@ fn eval_const_i128(expr: &Expr, constants: &BTreeMap<String, ConstValue>) -> Opt
                         Some(a.rem_euclid(b))
                     }
                 }
+                BinOp::Pow => u32::try_from(b).ok().and_then(|exp| a.checked_pow(exp)),
                 _ => None,
             }
         }

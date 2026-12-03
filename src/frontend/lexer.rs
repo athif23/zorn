@@ -28,55 +28,65 @@ pub enum TokenKind {
     Theorem,
     Instance,
     Local,
+    Recursive,
     // Symbols & Operators
-    DefEq,      // ==
-    Eq,         // =
-    Neq,        // /= or #
-    Lt,         // <
-    Le,         // <= or =<
-    Gt,         // >
-    Ge,         // >=
-    And,        // /\
-    Or,         // \/
-    Not,        // ~
-    Implies,    // =>
-    Iff,        // <=>
-    LeadsTo,    // ~>
-    Arrow,      // ->
-    LArrow,     // <-
-    Box,        // []
-    Diamond,    // <>
-    ColonColon, // ::
-    Exists,     // \E
-    Forall,     // \A
-    InOp,       // \in
-    NotInOp,    // \notin
-    Cap,        // \cap
-    Cup,        // \cup
-    SubsetEq,   // \subseteq
-    Backslash,  // \ (set minus)
-    MapsTo,     // |->
-    DotDot,     // ..
-    Dot,        // .
-    Plus,       // +
-    Minus,      // -
-    Star,       // *
-    Percent,    // %
-    Div,        // \div
-    Times,      // \X or \times
-    Prime,      // '
-    Bang,       // !
-    At,         // @
-    Colon,      // :
-    Comma,      // ,
-    LParen,     // (
-    RParen,     // )
-    LBracket,   // [
-    RBracket,   // ]
-    LBrace,     // {
-    RBrace,     // }
-    LAngle,     // <<
-    RAngle,     // >>
+    DefEq,             // ==
+    Eq,                // =
+    Neq,               // /= or #
+    Lt,                // <
+    Le,                // <= or =<
+    Gt,                // >
+    Ge,                // >=
+    And,               // /\
+    Or,                // \/
+    Not,               // ~
+    Implies,           // =>
+    Iff,               // <=>
+    LeadsTo,           // ~>
+    Arrow,             // ->
+    LArrow,            // <-
+    Box,               // []
+    Diamond,           // <>
+    ColonColon,        // ::
+    Exists,            // \E
+    Forall,            // \A
+    InOp,              // \in
+    NotInOp,           // \notin
+    Cap,               // \cap
+    Cup,               // \cup
+    SubsetEq,          // \subseteq
+    Backslash,         // \ (set minus)
+    MapsTo,            // |->
+    DotDot,            // ..
+    Dot,               // .
+    Plus,              // +
+    Minus,             // -
+    Star,              // *
+    Percent,           // %
+    Div,               // \div
+    Times,             // \X or \times
+    SeqConcat,         // \o or \circ
+    Caret,             // ^
+    Slash,             // /
+    Semi,              // ;
+    AtAt,              // @@
+    ColonGt,           // :>
+    TemporalExists,    // \EE
+    TemporalForall,    // \AA
+    UserInfix(String), // \prec, \preceq, \cdot, etc.
+    Prime,             // '
+    Bang,              // !
+    At,                // @
+    Colon,             // :
+    Comma,             // ,
+    LParen,            // (
+    RParen,            // )
+    LBracket,          // [
+    RBracket,          // ]
+    LBrace,            // {
+    RBrace,            // }
+    LAngle,            // <<
+    RAngle,            // >>
     // Literals & Identifiers
     Ident(String),
     Int(u64),
@@ -92,10 +102,55 @@ pub struct Token {
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
-    let chars: Vec<char> = input.chars().collect();
+    tokenize_inner(input, false)
+}
+
+pub fn tokenize_module(input: &str) -> Result<Vec<Token>, String> {
+    tokenize_inner(input, true)
+}
+
+fn find_module_header_start(chars: &[char]) -> (usize, usize) {
     let n = chars.len();
     let mut i = 0;
     let mut line = 1;
+    while i < n {
+        let line_start = i;
+        while i < n && chars[i] != '\n' {
+            i += 1;
+        }
+        let slice = &chars[line_start..i];
+        let trimmed_start = slice
+            .iter()
+            .position(|c| !c.is_whitespace())
+            .unwrap_or(slice.len());
+        let trimmed = &slice[trimmed_start..];
+        if trimmed.len() >= 4
+            && trimmed[0] == '-'
+            && trimmed[1] == '-'
+            && trimmed[2] == '-'
+            && trimmed[3] == '-'
+        {
+            let text: String = trimmed.iter().collect();
+            if text.contains("MODULE") {
+                return (line_start, line);
+            }
+        }
+        if i < n && chars[i] == '\n' {
+            i += 1;
+            line += 1;
+        }
+    }
+    (0, 1)
+}
+
+fn tokenize_inner(input: &str, skip_preamble: bool) -> Result<Vec<Token>, String> {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let (mut i, mut line) = if skip_preamble {
+        find_module_header_start(&chars)
+    } else {
+        (0, 1)
+    };
     let mut col = 1;
     let mut tokens = Vec::new();
 
@@ -122,22 +177,28 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        // Block comment: (* ... *)
+        // Block comment: (* ... *), supporting standard TLA+ nesting
         if c == '(' && i + 1 < n && chars[i + 1] == '*' {
             i += 2;
             col += 2;
-            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == ')') {
-                if chars[i] == '\n' {
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if i + 1 < n && chars[i] == '(' && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                    col += 2;
+                } else if i + 1 < n && chars[i] == '*' && chars[i + 1] == ')' {
+                    depth -= 1;
+                    i += 2;
+                    col += 2;
+                } else if chars[i] == '\n' {
                     line += 1;
                     col = 1;
+                    i += 1;
                 } else {
                     col += 1;
+                    i += 1;
                 }
-                i += 1;
-            }
-            if i + 1 < n {
-                i += 2;
-                col += 2;
             }
             continue;
         }
@@ -325,6 +386,26 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             });
             continue;
         }
+        if c == ':' && i + 1 < n && chars[i + 1] == '>' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::ColonGt,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+        if c == '@' && i + 1 < n && chars[i + 1] == '@' {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::AtAt,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
         if c == '<' && i + 1 < n && chars[i + 1] == '<' {
             i += 2;
             col += 2;
@@ -390,13 +471,29 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 let kind = match word.as_str() {
                     "E" => TokenKind::Exists,
                     "A" => TokenKind::Forall,
+                    "EE" => TokenKind::TemporalExists,
+                    "AA" => TokenKind::TemporalForall,
                     "in" => TokenKind::InOp,
                     "notin" => TokenKind::NotInOp,
                     "cap" | "intersect" => TokenKind::Cap,
                     "cup" | "union" => TokenKind::Cup,
                     "subseteq" => TokenKind::SubsetEq,
+                    "leq" | "le" => TokenKind::Le,
+                    "geq" | "ge" => TokenKind::Ge,
+                    "neg" | "lnot" => TokenKind::Not,
+                    "land" => TokenKind::And,
+                    "lor" => TokenKind::Or,
+                    "equiv" => TokenKind::Iff,
+                    "o" | "circ" => TokenKind::SeqConcat,
                     "div" => TokenKind::Div,
                     "times" | "X" => TokenKind::Times,
+                    "prec" | "preceq" | "succ" | "succeq" | "cdot" | "oplus" | "ominus"
+                    | "otimes" | "oslash" | "odot" | "sqcap" | "sqcup" | "sqsubseteq"
+                    | "sqsupseteq" | "ll" | "gg" | "sim" | "simeq" | "asymp" | "approx"
+                    | "cong" | "doteq" | "propto" | "wr" | "star" | "bullet" | "uplus"
+                    | "subset" | "supset" | "supseteq" => {
+                        TokenKind::UserInfix(format!("\\{}", word))
+                    }
                     other => {
                         return Err(format!(
                             "Unsupported backslash operator '\\{}' at {}:{}",
@@ -502,6 +599,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 "THEOREM" | "LEMMA" | "PROPOSITION" | "COROLLARY" => TokenKind::Theorem,
                 "INSTANCE" => TokenKind::Instance,
                 "LOCAL" => TokenKind::Local,
+                "RECURSIVE" => TokenKind::Recursive,
                 _ => TokenKind::Ident(ident),
             };
             tokens.push(Token {
@@ -523,6 +621,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             '-' => TokenKind::Minus,
             '*' => TokenKind::Star,
             '%' => TokenKind::Percent,
+            '^' => TokenKind::Caret,
+            '/' => TokenKind::Slash,
+            ';' => TokenKind::Semi,
             '\'' => TokenKind::Prime,
             '!' => TokenKind::Bang,
             '@' => TokenKind::At,

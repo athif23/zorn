@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::frontend::ast::{
     BinOp, ConfigAst, ConstValue, ExceptStep, Expr, InstanceDecl, ModuleAst, OpDef, UnOp,
 };
-use crate::frontend::lexer::{tokenize, Token, TokenKind};
+use crate::frontend::lexer::{tokenize, tokenize_module, Token, TokenKind};
 
 enum TopLevelItem {
     Def(OpDef),
@@ -111,11 +111,15 @@ impl Parser {
                 }
                 TokenKind::Constants => {
                     self.bump();
-                    constants.extend(self.parse_ident_list()?);
+                    constants.extend(self.parse_const_decl_list()?);
                 }
                 TokenKind::Variables => {
                     self.bump();
                     variables.extend(self.parse_ident_list()?);
+                }
+                TokenKind::Recursive => {
+                    self.bump();
+                    let _ = self.parse_const_decl_list()?;
                 }
                 TokenKind::Assume | TokenKind::Theorem => {
                     self.skip_non_def_top_level();
@@ -163,10 +167,17 @@ impl Parser {
             | TokenKind::Assume
             | TokenKind::Theorem
             | TokenKind::Instance
-            | TokenKind::Local => true,
+            | TokenKind::Local
+            | TokenKind::Recursive => true,
             TokenKind::Ident(_) if tok.col == 1 => {
-                // Top-level operator definition: `Name ==` or `Name(...) ==`
+                // Top-level operator definition: `Name ==`, `Name(...) ==`, `Name[...] ==`, or `a \op b ==`
                 if *self.peek_at(1) == TokenKind::DefEq {
+                    return true;
+                }
+                if matches!(self.peek_at(1), TokenKind::UserInfix(_))
+                    && matches!(self.peek_at(2), TokenKind::Ident(_))
+                    && *self.peek_at(3) == TokenKind::DefEq
+                {
                     return true;
                 }
                 if *self.peek_at(1) == TokenKind::LParen {
@@ -174,6 +185,27 @@ impl Parser {
                     while off < 32 {
                         match self.peek_at(off) {
                             TokenKind::RParen => return *self.peek_at(off + 1) == TokenKind::DefEq,
+                            TokenKind::Eof => return false,
+                            _ => off += 1,
+                        }
+                    }
+                }
+                if *self.peek_at(1) == TokenKind::LBracket {
+                    let mut off = 2;
+                    let mut depth = 1usize;
+                    while off < 64 {
+                        match self.peek_at(off) {
+                            TokenKind::LBracket => {
+                                depth += 1;
+                                off += 1;
+                            }
+                            TokenKind::RBracket => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return *self.peek_at(off + 1) == TokenKind::DefEq;
+                                }
+                                off += 1;
+                            }
                             TokenKind::Eof => return false,
                             _ => off += 1,
                         }
@@ -222,8 +254,72 @@ impl Parser {
         })
     }
 
+    fn parse_const_decl_list(&mut self) -> Result<Vec<String>, String> {
+        let mut list = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            // Optional higher-order operator arity placeholder: `Op(_, _)`
+            if *self.peek_kind() == TokenKind::LParen {
+                self.bump();
+                let mut depth = 1usize;
+                while depth > 0 && *self.peek_kind() != TokenKind::Eof {
+                    match self.peek_kind() {
+                        TokenKind::LParen => {
+                            depth += 1;
+                            self.bump();
+                        }
+                        TokenKind::RParen => {
+                            depth -= 1;
+                            self.bump();
+                        }
+                        _ => {
+                            self.bump();
+                        }
+                    }
+                }
+            }
+            list.push(name);
+            if *self.peek_kind() == TokenKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(list)
+    }
+
+    fn parse_func_binders(&mut self) -> Result<Vec<(String, Expr)>, String> {
+        let mut binders = Vec::new();
+        loop {
+            let mut vars = vec![self.expect_ident()?];
+            while *self.peek_kind() == TokenKind::Comma {
+                self.bump();
+                vars.push(self.expect_ident()?);
+            }
+            self.expect(TokenKind::InOp)?;
+            let domain = self.parse_expr(0)?;
+            for v in vars {
+                binders.push((v, domain.clone()));
+            }
+            if *self.peek_kind() == TokenKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(binders)
+    }
+
     fn parse_op_def_or_instance(&mut self) -> Result<TopLevelItem, String> {
         let save = self.pos;
+        if matches!(self.peek_kind(), TokenKind::Ident(_))
+            && matches!(
+                self.peek_at(1),
+                TokenKind::UserInfix(_) | TokenKind::LBracket
+            )
+        {
+            return self.parse_op_def().map(TopLevelItem::Def);
+        }
         let name = self.expect_ident()?;
         let mut params = Vec::new();
         if *self.peek_kind() == TokenKind::LParen {
@@ -244,6 +340,38 @@ impl Parser {
 
     fn parse_op_def(&mut self) -> Result<OpDef, String> {
         let name = self.expect_ident()?;
+        // User-defined infix operator: `a \prec b == body`
+        if let TokenKind::UserInfix(op_name) = self.peek_kind().clone() {
+            self.bump();
+            let rhs_param = self.expect_ident()?;
+            self.expect(TokenKind::DefEq)?;
+            let body = self.parse_expr(0)?;
+            return Ok(OpDef {
+                name: op_name,
+                params: vec![name, rhs_param],
+                body,
+            });
+        }
+        // Function-definition syntax: `f[x \in S] == body` or `f[x, y \in S] == body`
+        if *self.peek_kind() == TokenKind::LBracket {
+            self.bump();
+            let binders = self.parse_func_binders()?;
+            self.expect(TokenKind::RBracket)?;
+            self.expect(TokenKind::DefEq)?;
+            let mut body = self.parse_expr(0)?;
+            for (var, domain) in binders.into_iter().rev() {
+                body = Expr::FuncConstruct {
+                    var,
+                    domain: Box::new(domain),
+                    body: Box::new(body),
+                };
+            }
+            return Ok(OpDef {
+                name,
+                params: Vec::new(),
+                body,
+            });
+        }
         let mut params = Vec::new();
         if *self.peek_kind() == TokenKind::LParen {
             self.bump();
@@ -355,8 +483,12 @@ impl Parser {
             TokenKind::Choose => {
                 self.bump();
                 let var = self.expect_ident()?;
-                self.expect(TokenKind::InOp)?;
-                let domain = self.parse_expr(min_col)?;
+                let domain = if *self.peek_kind() == TokenKind::InOp {
+                    self.bump();
+                    self.parse_expr(min_col)?
+                } else {
+                    Expr::Ident("__UNBOUNDED__".to_string())
+                };
                 self.expect(TokenKind::Colon)?;
                 let body = self.parse_expr(min_col)?;
                 Ok(Expr::Choose {
@@ -369,6 +501,11 @@ impl Parser {
                 self.bump();
                 let mut defs = Vec::new();
                 while *self.peek_kind() != TokenKind::InKw && *self.peek_kind() != TokenKind::Eof {
+                    if *self.peek_kind() == TokenKind::Recursive {
+                        self.bump();
+                        let _ = self.parse_const_decl_list()?;
+                        continue;
+                    }
                     defs.push(self.parse_op_def()?);
                 }
                 self.expect(TokenKind::InKw)?;
@@ -509,6 +646,15 @@ impl Parser {
                     rhs: Box::new(rhs),
                 });
             }
+        } else if let TokenKind::UserInfix(op_name) = self.peek_kind().clone() {
+            if self.peek().col >= min_col {
+                self.bump();
+                let rhs = self.parse_set_op(min_col)?;
+                return Ok(Expr::Call {
+                    name: op_name,
+                    args: vec![lhs, rhs],
+                });
+            }
         }
         Ok(lhs)
     }
@@ -558,6 +704,7 @@ impl Parser {
             let op = match self.peek_kind() {
                 TokenKind::Plus => Some(BinOp::Add),
                 TokenKind::Minus => Some(BinOp::Sub),
+                TokenKind::SeqConcat => Some(BinOp::SeqConcat),
                 _ => None,
             };
             if let Some(op) = op {
@@ -584,6 +731,7 @@ impl Parser {
                 TokenKind::Star => Some(BinOp::Mul),
                 TokenKind::Div => Some(BinOp::Div),
                 TokenKind::Percent => Some(BinOp::Mod),
+                TokenKind::Caret => Some(BinOp::Pow),
                 _ => None,
             };
             if let Some(op) = op {
@@ -606,7 +754,12 @@ impl Parser {
     fn parse_unary(&mut self, min_col: usize) -> Result<Expr, String> {
         if *self.peek_kind() == TokenKind::Not {
             self.bump();
-            let expr = self.parse_unary(min_col)?;
+            let expr = if matches!(self.peek_kind(), TokenKind::And | TokenKind::Or) {
+                let bcol = self.peek().col;
+                self.parse_expr(bcol)?
+            } else {
+                self.parse_unary(min_col)?
+            };
             return Ok(Expr::Unary {
                 op: UnOp::Not,
                 expr: Box::new(expr),
@@ -689,7 +842,17 @@ impl Parser {
             match self.peek_kind() {
                 TokenKind::LBracket => {
                     self.bump();
-                    let arg = self.parse_expr(0)?;
+                    let first_arg = self.parse_expr(0)?;
+                    let arg = if *self.peek_kind() == TokenKind::Comma {
+                        let mut args = vec![first_arg];
+                        while *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                            args.push(self.parse_expr(0)?);
+                        }
+                        Expr::Tuple(args)
+                    } else {
+                        first_arg
+                    };
                     self.expect(TokenKind::RBracket)?;
                     expr = Expr::FuncApp {
                         func: Box::new(expr),
@@ -870,25 +1033,30 @@ impl Parser {
                 // 4) [base EXCEPT ![k] = v]     (function/record except)
                 // 5) [D -> C]                   (function set with arbitrary domain expr D)
                 self.bump();
+                // Check for function constructor: `[x \in S |-> body]` or `[x, y \in S |-> body]`
                 if matches!(self.peek_kind(), TokenKind::Ident(_))
-                    && matches!(
-                        self.peek_at(1),
-                        TokenKind::InOp | TokenKind::MapsTo | TokenKind::Colon | TokenKind::Except
-                    )
+                    && (*self.peek_at(1) == TokenKind::InOp
+                        || (*self.peek_at(1) == TokenKind::Comma
+                            && self.looks_like_func_construct_binders()))
                 {
-                    let first = self.expect_ident()?;
-                    if *self.peek_kind() == TokenKind::InOp {
-                        self.bump();
-                        let domain = self.parse_expr(0)?;
-                        self.expect(TokenKind::MapsTo)?;
-                        let body = self.parse_expr(0)?;
-                        self.expect(TokenKind::RBracket)?;
-                        return Ok(Expr::FuncConstruct {
-                            var: first,
+                    let binders = self.parse_func_binders()?;
+                    self.expect(TokenKind::MapsTo)?;
+                    let mut body = self.parse_expr(0)?;
+                    self.expect(TokenKind::RBracket)?;
+                    for (var, domain) in binders.into_iter().rev() {
+                        body = Expr::FuncConstruct {
+                            var,
                             domain: Box::new(domain),
                             body: Box::new(body),
-                        });
-                    } else if *self.peek_kind() == TokenKind::MapsTo {
+                        };
+                    }
+                    return Ok(body);
+                }
+                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && matches!(self.peek_at(1), TokenKind::MapsTo | TokenKind::Colon)
+                {
+                    let first = self.expect_ident()?;
+                    if *self.peek_kind() == TokenKind::MapsTo {
                         self.bump();
                         let val = self.parse_expr(0)?;
                         let mut fields = vec![(first, val)];
@@ -914,55 +1082,68 @@ impl Parser {
                         }
                         self.expect(TokenKind::RBracket)?;
                         return Ok(Expr::RecordSet(fields));
-                    } else if *self.peek_kind() == TokenKind::Except {
-                        self.bump();
-                        let mut updates = Vec::new();
+                    }
+                }
+                let base_or_dom = self.parse_expr(0)?;
+                if *self.peek_kind() == TokenKind::Except {
+                    self.bump();
+                    let mut updates = Vec::new();
+                    loop {
+                        self.expect(TokenKind::Bang)?;
+                        let mut steps = Vec::new();
                         loop {
-                            self.expect(TokenKind::Bang)?;
-                            let mut steps = Vec::new();
-                            loop {
-                                if *self.peek_kind() == TokenKind::LBracket {
-                                    self.bump();
-                                    let k = self.parse_expr(0)?;
-                                    self.expect(TokenKind::RBracket)?;
-                                    steps.push(ExceptStep::Index(k));
-                                } else if *self.peek_kind() == TokenKind::Dot {
-                                    self.bump();
-                                    let f = self.expect_ident()?;
-                                    steps.push(ExceptStep::Field(f));
-                                } else {
-                                    break;
-                                }
-                            }
-                            if steps.is_empty() {
-                                return Err(format!(
-                                    "Expected '[key]' or '.field' after '!' in EXCEPT at {}:{}",
-                                    self.peek().line,
-                                    self.peek().col
-                                ));
-                            }
-                            self.expect(TokenKind::Eq)?;
-                            let v = self.parse_expr(0)?;
-                            updates.push((steps, v));
-                            if *self.peek_kind() == TokenKind::Comma {
+                            if *self.peek_kind() == TokenKind::LBracket {
                                 self.bump();
+                                let first_k = self.parse_expr(0)?;
+                                if *self.peek_kind() == TokenKind::Comma {
+                                    let mut ks = vec![first_k];
+                                    while *self.peek_kind() == TokenKind::Comma {
+                                        self.bump();
+                                        ks.push(self.parse_expr(0)?);
+                                    }
+                                    self.expect(TokenKind::RBracket)?;
+                                    for k in ks {
+                                        steps.push(ExceptStep::Index(k));
+                                    }
+                                } else {
+                                    self.expect(TokenKind::RBracket)?;
+                                    steps.push(ExceptStep::Index(first_k));
+                                }
+                            } else if *self.peek_kind() == TokenKind::Dot {
+                                self.bump();
+                                let f = self.expect_ident()?;
+                                steps.push(ExceptStep::Field(f));
                             } else {
                                 break;
                             }
                         }
-                        self.expect(TokenKind::RBracket)?;
-                        return Ok(Expr::FuncExcept {
-                            base: Box::new(Expr::Ident(first)),
-                            updates,
-                        });
+                        if steps.is_empty() {
+                            return Err(format!(
+                                "Expected '[key]' or '.field' after '!' in EXCEPT at {}:{}",
+                                self.peek().line,
+                                self.peek().col
+                            ));
+                        }
+                        self.expect(TokenKind::Eq)?;
+                        let v = self.parse_expr(0)?;
+                        updates.push((steps, v));
+                        if *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
                     }
+                    self.expect(TokenKind::RBracket)?;
+                    return Ok(Expr::FuncExcept {
+                        base: Box::new(base_or_dom),
+                        updates,
+                    });
                 }
-                let domain = self.parse_expr(0)?;
                 self.expect(TokenKind::Arrow)?;
                 let codomain = self.parse_expr(0)?;
                 self.expect(TokenKind::RBracket)?;
                 Ok(Expr::FuncSet {
-                    domain: Box::new(domain),
+                    domain: Box::new(base_or_dom),
                     codomain: Box::new(codomain),
                 })
             }
@@ -1191,10 +1372,23 @@ impl Parser {
             symmetry,
         })
     }
+
+    fn looks_like_func_construct_binders(&self) -> bool {
+        let mut off = 0usize;
+        while off < 64 {
+            match self.peek_at(off) {
+                TokenKind::Ident(_) => off += 1,
+                TokenKind::Comma => off += 1,
+                TokenKind::InOp => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 pub fn parse_module(src: &str) -> Result<ModuleAst, String> {
-    let tokens = tokenize(src)?;
+    let tokens = tokenize_module(src)?;
     let mut parser = Parser::new(tokens);
     parser.parse_module()
 }

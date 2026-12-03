@@ -29,6 +29,7 @@ fn print_usage() {
     eprintln!("  --no-liveness                Skip temporal liveness checks (-lncheck off)");
     eprintln!("  -deadlock, --no-deadlock     Disable deadlock checking");
     eprintln!("  --no-por | --force-por       Disable or force Stubborn-Set POR");
+    eprintln!("  --no-symmetry                Disable SYMMETRY canonicalization");
     eprintln!("  --max-states <N>             Maximum states to explore in native BFS");
     eprintln!("  --int-width <B>              Bit-width for integer variables (default: 64)");
     eprintln!("  --solver <bin>               External BTOR2 solver for ic3/auto (default: auto)");
@@ -265,6 +266,9 @@ fn main() {
                 native_opts.enable_por = true;
                 native_opts.force_por = true;
             }
+            "--no-symmetry" => {
+                native_opts.enable_symmetry = false;
+            }
             "--no-liveness" => {
                 native_opts.check_liveness = false;
             }
@@ -392,6 +396,28 @@ fn main() {
         flat.strong_fairness.len(),
         indep_pct
     );
+    if let Some(ref reason) = flat.symmetry.disabled_reason {
+        println!("[zorn] Note: {}", reason);
+    } else if flat.symmetry.is_active() {
+        let want_liveness = native_opts.check_liveness
+            && !flat.liveness_properties.is_empty()
+            && !native_opts.low_mem;
+        if !native_opts.enable_symmetry {
+            println!("[zorn] Note: SYMMETRY disabled via --no-symmetry");
+        } else if want_liveness {
+            println!(
+                "[zorn] Note: SYMMETRY disabled during liveness checking (same soundness rule as TLC)"
+            );
+        } else {
+            let desc: Vec<String> = flat
+                .symmetry
+                .groups
+                .iter()
+                .map(|g| format!("{}({})", g.name, g.elements.len()))
+                .collect();
+            println!("[zorn] Symmetry reduction active: {}", desc.join(", "));
+        }
+    }
     if !flat.skipped_properties.is_empty() {
         println!(
             "[zorn] Note: skipped {} liveness/temporal properties (not checked yet): {}",

@@ -192,6 +192,58 @@ pub struct FlatSystem {
     pub skipped_properties: Vec<String>,
     /// Optional `CHECK_DEADLOCK TRUE|FALSE` directive from `.cfg`.
     pub check_deadlock: Option<bool>,
+    /// Optional `SYMMETRY` reduction specification inferred from `.cfg` (`Permutations(S)`).
+    pub symmetry: SymmetrySpec,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymmetryGroup {
+    pub name: String,
+    pub elements: Vec<String>,
+}
+
+/// How a `FlatVar`'s scalar value transforms under a symmetry permutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymmetryValKind {
+    /// `ScalarType::Enum`: variants belonging to any symmetry group permute; other variants stay fixed.
+    Enum {
+        /// For each variant index, `Some((group_idx, elem_idx))` if it belongs to a symmetry group.
+        variant_to_group_elem: Vec<Option<(usize, usize)>>,
+        /// Indexed by `[group_idx][elem_idx]` -> variant index (empty vec for groups not present).
+        elem_to_variant: Vec<Vec<u64>>,
+    },
+    /// `ScalarType::BitSet`: bits corresponding to elements of `group` permute.
+    BitSet { group: usize, elem_to_bit: Vec<u32> },
+    /// `ScalarType::PairBitSet`: `int_width`-bit chunks for each element of `group` permute.
+    PairBitSet {
+        group: usize,
+        int_width: u32,
+        elem_to_slot: Vec<usize>,
+    },
+}
+
+/// A group of `FlatVar`s differing only in symmetric map-key coordinates.
+#[derive(Debug, Clone)]
+pub struct SymmetryVarFamily {
+    /// Which symmetry groups index this family (length 1 for 1D `[S -> T]`, 2 for 2D `[S1 -> [S2 -> T]]`).
+    pub group_axes: Vec<usize>,
+    /// Row-major `FlatVar` IDs indexed by `(e_0, e_1, ...)` where `e_a in 0..groups[group_axes[a]].elements.len()`.
+    pub var_ids: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SymmetrySpec {
+    pub groups: Vec<SymmetryGroup>,
+    pub var_val_kind: Vec<Option<SymmetryValKind>>,
+    pub families: Vec<SymmetryVarFamily>,
+    /// Non-empty when `SYMMETRY` was present in `.cfg` but auto-disabled for soundness.
+    pub disabled_reason: Option<String>,
+}
+
+impl SymmetrySpec {
+    pub fn is_active(&self) -> bool {
+        !self.groups.is_empty() && self.disabled_reason.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]

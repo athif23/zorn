@@ -94,13 +94,13 @@ zorn compile examples/two_phase_commit.tla examples/two_phase_commit.cfg -o two_
 ## CLI Usage
 
 ```text
-zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3|auto] [-workers N|auto] [--low-mem] [--no-liveness] [--no-deadlock|-deadlock] [--no-por|--force-por] [--max-states N] [--int-width B] [--solver <bin>]
+zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3|auto] [-workers N|auto] [--low-mem] [--no-liveness] [--no-deadlock|-deadlock] [--no-por|--force-por] [--no-symmetry] [--max-states N] [--int-width B] [--solver <bin>]
 zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 ```
 
 ## Supported Standard TLA+ Subset
 
-- **Structure & config:** `SPECIFICATION`, `INIT` / `NEXT`, `CHECK_DEADLOCK`, `CONSTANTS`, `VARIABLES`, `LET ... IN` (including parametric local ops), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`
+- **Structure & config:** `SPECIFICATION`, `INIT` / `NEXT`, `CHECK_DEADLOCK`, `SYMMETRY` (`Permutations(S)` and unions), `CONSTANTS`, `VARIABLES`, `LET ... IN` (including parametric local ops), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`
 - **Expressions:** `CHOOSE`, `DOMAIN`, `UNION`, `ENABLED`, `<=>`, `=<`, `+`, `-`, `*`, `\div`, `%`, unary `-`, sequential primed references (`small' = small - (big' - big)`)
 - **Data types:** booleans, fixed-width integers (`--int-width B`), interned string enums, records, finite-domain maps (`[D |-> ...]` and `[D -> C]`), nested 2D maps, chained `EXCEPT`, bounded `Sequences` (`<<>>`, `Append`, `Len`, `Head`, `Tail`, `1..Len(s)`), and bitsets (`BitSet`, `IntBitSet`, `PairBitSet`, `SUBSET`, `Cardinality`, `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, set filters, set maps)
 - **Properties:** state invariants (`INVARIANTS`), deadlocks, two-state action properties (`[][P]_vars`), and liveness (`P ~> Q`, `[]<>Q`, quantified obligations) under `WF_vars` and `SF_vars`

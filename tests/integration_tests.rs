@@ -918,3 +918,328 @@ HasBigInts == (n > 50) => (20 \in s /\ 50 \in s /\ ~(21 \in s))
         other => panic!("Expected IntSet64 ExhaustiveSafe(3), got {:?}", other),
     }
 }
+
+#[test]
+fn test_symmetry_two_phase_commit_exact_tlc_parity_and_16rm() {
+    let base_tla = std::fs::read_to_string("examples/two_phase_commit.tla")
+        .expect("should read examples/two_phase_commit.tla");
+    let sym_tla = base_tla.replace(
+        "CONSTANTS RM",
+        "EXTENDS TLC\nCONSTANTS RM\nPerms == Permutations(RM)",
+    );
+
+    // 6-RM exact parity with TLC 2.19: 553 distinct canonical states, 4327 transitions
+    // (vs 50,816 unreduced states with --no-symmetry).
+    let cfg_6 = "\
+CONSTANTS
+    RM = {rm1, rm2, rm3, rm4, rm5, rm6}
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANT TCConsistent
+CHECK_DEADLOCK FALSE
+";
+    let flat_6 = compile_inline(&sym_tla, cfg_6, 8);
+    assert!(flat_6.symmetry.is_active());
+    let engine_6 = NativeEngine::new(&flat_6);
+
+    for (workers, low_mem, expected_mode) in [
+        (1, false, "bfs+sym"),
+        (4, false, "parallel-bfs+sym"),
+        (4, true, "low-mem-bfs+sym"),
+    ] {
+        match engine_6.check(&NativeOptions {
+            workers,
+            low_mem,
+            check_deadlock: false,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::ExhaustiveSafe(s) => {
+                assert_eq!(s.mode, expected_mode);
+                assert_eq!(s.states_explored, 553);
+                assert_eq!(s.transitions_fired, 4327);
+            }
+            other => panic!(
+                "Expected ExhaustiveSafe(553) in {}, got {:?}",
+                expected_mode, other
+            ),
+        }
+    }
+
+    // Disabling symmetry reproduces the full 50,816-state space.
+    match engine_6.check(&NativeOptions {
+        workers: 4,
+        enable_symmetry: false,
+        enable_por: false,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 50_816),
+        other => panic!("Expected 50,816 states without symmetry, got {:?}", other),
+    }
+
+    // 16-RM (> 10^12 unreduced states): O(k log k) pure-unary canonicalization verifies exhaustively.
+    let cfg_16 = "\
+CONSTANTS
+    RM = {rm1, rm2, rm3, rm4, rm5, rm6, rm7, rm8, rm9, rm10, rm11, rm12, rm13, rm14, rm15, rm16}
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANT TCConsistent
+CHECK_DEADLOCK FALSE
+";
+    let flat_16 = compile_inline(&sym_tla, cfg_16, 8);
+    assert!(flat_16.symmetry.is_active());
+    match NativeEngine::new(&flat_16).check(&NativeOptions {
+        workers: 4,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => {
+            assert_eq!(s.mode, "parallel-bfs+sym");
+            assert_eq!(s.states_explored, 21_335);
+            assert_eq!(s.transitions_fired, 450_858);
+        }
+        other => panic!(
+            "Expected 16-RM TwoPhaseCommit ExhaustiveSafe(21335), got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_symmetry_coupled_enum_bitset_and_2d_map_exact_tlc_parity() {
+    let tla = r#"
+---- MODULE CoupledSym ----
+EXTENDS TLC
+CONSTANTS Procs
+VARIABLES leader, active, ack
+Perms == Permutations(Procs)
+Init ==
+    /\ leader = "NONE"
+    /\ active = {}
+    /\ ack = [a \in Procs |-> [b \in Procs |-> FALSE]]
+Elect(p) ==
+    /\ leader = "NONE"
+    /\ leader' = p
+    /\ active' = active \cup {p}
+    /\ UNCHANGED ack
+Ack(a, b) ==
+    /\ leader = a
+    /\ ~ack[a][b]
+    /\ ack' = [ack EXCEPT ![a][b] = TRUE]
+    /\ active' = active \cup {b}
+    /\ UNCHANGED leader
+StepDown ==
+    /\ leader # "NONE"
+    /\ leader' = "NONE"
+    /\ UNCHANGED <<active, ack>>
+Next ==
+    \/ StepDown
+    \/ \E p \in Procs : Elect(p)
+    \/ \E a \in Procs : \E b \in Procs : Ack(a, b)
+LeaderActive == leader # "NONE" => leader \in active
+====
+"#;
+    let cfg = "\
+CONSTANTS
+    Procs = {p1, p2, p3, p4}
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANT LeaderActive
+CHECK_DEADLOCK FALSE
+";
+    let flat = compile_inline(tla, cfg, 8);
+    assert!(flat.symmetry.is_active());
+    let engine = NativeEngine::new(&flat);
+
+    // Exact parity with TLC 2.19: 14,907 distinct states, 48,037 transitions.
+    for (workers, low_mem, expected_mode) in [
+        (1, false, "bfs+sym"),
+        (4, false, "parallel-bfs+sym"),
+        (4, true, "low-mem-bfs+sym"),
+    ] {
+        match engine.check(&NativeOptions {
+            workers,
+            low_mem,
+            check_deadlock: false,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::ExhaustiveSafe(s) => {
+                assert_eq!(s.mode, expected_mode);
+                assert_eq!(s.states_explored, 14_907);
+                assert_eq!(s.transitions_fired, 48_037);
+            }
+            other => panic!(
+                "Expected CoupledSym ExhaustiveSafe(14907) in {}, got {:?}",
+                expected_mode, other
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_symmetry_catches_bug_with_concrete_valid_trace() {
+    // Symmetric protocol with a real invariant violation at depth 3:
+    // Elect(p) -> Ack(p, q) -> Ack(p, r) makes Cardinality(active) == 3, violating MaxTwoActive.
+    let tla = r#"
+---- MODULE CoupledSymBug ----
+EXTENDS TLC, FiniteSets
+CONSTANTS Procs
+VARIABLES leader, active, ack
+Perms == Permutations(Procs)
+Init ==
+    /\ leader = "NONE"
+    /\ active = {}
+    /\ ack = [a \in Procs |-> [b \in Procs |-> FALSE]]
+Elect(p) ==
+    /\ leader = "NONE"
+    /\ leader' = p
+    /\ active' = active \cup {p}
+    /\ UNCHANGED ack
+Ack(a, b) ==
+    /\ leader = a
+    /\ ~ack[a][b]
+    /\ ack' = [ack EXCEPT ![a][b] = TRUE]
+    /\ active' = active \cup {b}
+    /\ UNCHANGED leader
+Next ==
+    \/ \E p \in Procs : Elect(p)
+    \/ \E a \in Procs : \E b \in Procs : Ack(a, b)
+MaxTwoActive == Cardinality(active) <= 2
+====
+"#;
+    let cfg = "\
+CONSTANTS
+    Procs = {p1, p2, p3, p4}
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANT MaxTwoActive
+CHECK_DEADLOCK FALSE
+";
+    let flat = compile_inline(tla, cfg, 8);
+    assert!(flat.symmetry.is_active());
+    let engine = NativeEngine::new(&flat);
+
+    for (workers, low_mem) in [(1, false), (4, false), (4, true)] {
+        match engine.check(&NativeOptions {
+            workers,
+            low_mem,
+            check_deadlock: false,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::Unsafe {
+                violated_property,
+                trace,
+                ..
+            } => {
+                assert_eq!(violated_property, "INVARIANT");
+                // Shortest trace has 4 states (depth 3): Init -> Elect -> Ack -> Ack.
+                assert_eq!(trace.len(), 4, "Expected 4-state shortest trace");
+                // Verify concrete step continuity (no permutation jump): leader chosen at step 1
+                // must remain the exact same concrete process at steps 2 and 3.
+                let get_var = |step: usize, name: &str| -> String {
+                    trace[step]
+                        .1
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap()
+                };
+                assert_eq!(get_var(0, "leader"), "\"NONE\"");
+                let chosen_leader = get_var(1, "leader");
+                assert_ne!(chosen_leader, "\"NONE\"");
+                assert_eq!(get_var(2, "leader"), chosen_leader);
+                assert_eq!(get_var(3, "leader"), chosen_leader);
+            }
+            other => panic!(
+                "Expected Unsafe trace (workers={}, low_mem={}), got {:?}",
+                workers, low_mem, other
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_symmetry_soundness_guards_hardcoded_elem_and_liveness() {
+    // 1. Hardcoded symmetry element in invariant must auto-disable SYMMETRY and still catch bug.
+    let broken_tla = r#"
+---- MODULE BrokenSym ----
+EXTENDS TLC
+RM == {"rm1", "rm2", "rm3"}
+VARIABLES state
+Perms == Permutations(RM)
+Init == state = [r \in RM |-> "idle"]
+Step(r) ==
+    /\ state[r] = "idle"
+    /\ state' = [state EXCEPT ![r] = "done"]
+Next == \E r \in RM : Step(r)
+OnlyRm1StaysIdle == state["rm1"] = "idle"
+====
+"#;
+    let broken_cfg = "\
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANT OnlyRm1StaysIdle
+CHECK_DEADLOCK FALSE
+";
+    let broken_flat = compile_inline(broken_tla, broken_cfg, 8);
+    assert!(
+        broken_flat.symmetry.disabled_reason.is_some(),
+        "Hardcoded symmetry element rm1 must auto-disable SYMMETRY"
+    );
+    match NativeEngine::new(&broken_flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property, ..
+        } => assert_eq!(violated_property, "INVARIANT"),
+        other => panic!("Expected BrokenSym Unsafe, got {:?}", other),
+    }
+
+    // 2. Liveness checking must auto-disable SYMMETRY and still catch liveness violations.
+    let live_tla = r#"
+---- MODULE SymLiveFail ----
+EXTENDS TLC
+CONSTANTS RM
+VARIABLES state
+vars == <<state>>
+Perms == Permutations(RM)
+Init == state = [r \in RM |-> "idle"]
+Work(r) ==
+    /\ state[r] = "idle"
+    /\ state' = [state EXCEPT ![r] = "done"]
+Next == (\E r \in RM : Work(r)) \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+TypeOK == \A r \in RM : state[r] \in {"idle", "done"}
+AllDone == []<>(\A r \in RM : state[r] = "done")
+====
+"#;
+    let live_cfg = "\
+CONSTANTS
+    RM = {rm1, rm2, rm3}
+SPECIFICATION Spec
+SYMMETRY Perms
+INVARIANTS TypeOK
+PROPERTIES AllDone
+";
+    let live_flat = compile_inline(live_tla, live_cfg, 8);
+    assert!(live_flat.symmetry.is_active());
+    match NativeEngine::new(&live_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property, ..
+        } => assert!(violated_property.contains("LIVENESS")),
+        other => panic!(
+            "Expected SymLiveFail to disable SYMMETRY and catch LIVENESS violation, got {:?}",
+            other
+        ),
+    }
+}

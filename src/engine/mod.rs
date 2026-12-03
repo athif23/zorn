@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::ir::{FlatAction, FlatBinOp, FlatExpr, FlatSystem, ScalarType};
+use crate::ir::{
+    FlatAction, FlatBinOp, FlatExpr, FlatSystem, ScalarType, SymmetrySpec, SymmetryValKind,
+    SymmetryVarFamily,
+};
 
 /// Fast non-cryptographic FxHash for bit-packed state deduplication.
 #[derive(Default)]
@@ -163,6 +166,7 @@ struct DispatchTable {
 pub struct NativeOptions {
     pub enable_por: bool,
     pub force_por: bool,
+    pub enable_symmetry: bool,
     pub check_liveness: bool,
     pub check_deadlock: bool,
     pub low_mem: bool,
@@ -180,6 +184,7 @@ impl Default for NativeOptions {
         Self {
             enable_por: true,
             force_por: false,
+            enable_symmetry: true,
             check_liveness: true,
             check_deadlock: true,
             low_mem: false,
@@ -187,6 +192,287 @@ impl Default for NativeOptions {
             swarm_steps: 200,
             swarm_walks: 20_000,
             workers: cpus.min(8),
+        }
+    }
+}
+#[derive(Debug, Clone)]
+enum CompiledValKind {
+    Enum {
+        variant_to_group_elem: Vec<Option<(usize, usize)>>,
+        elem_to_variant: Vec<Vec<u64>>,
+    },
+    BitSet {
+        group: usize,
+        elem_to_bit: Vec<u32>,
+        group_mask: u64,
+    },
+    PairBitSet {
+        group: usize,
+        int_width: u32,
+        chunk_mask: u64,
+        group_mask: u64,
+        elem_to_slot: Vec<usize>,
+    },
+}
+
+struct CompiledSymmetry {
+    group_sizes: Vec<usize>,
+    families: Vec<SymmetryVarFamily>,
+    var_val_kind: Vec<Option<CompiledValKind>>,
+    /// Non-family FlatVar IDs whose scalar values permute under symmetry.
+    non_family_val_vars: Vec<usize>,
+    /// True iff every symmetry group is purely unary (1D non-coupled maps + non-family BitSet/PairBitSet),
+    /// enabling O(k log k) zero-backtracking canonicalization.
+    all_pure_unary: bool,
+    /// Per-group 1D family indices where every member has `var_val_kind == None`.
+    unary_families: Vec<Vec<usize>>,
+    /// Per-group non-family BitSet variables: `(var_id, elem_to_bit)`.
+    unary_bitsets: Vec<Vec<(usize, Vec<u32>)>>,
+    /// Per-group non-family PairBitSet variables: `(var_id, int_width, chunk_mask, elem_to_slot)`.
+    #[allow(clippy::type_complexity)]
+    unary_pair_bitsets: Vec<Vec<(usize, u32, u64, Vec<usize>)>>,
+    /// Per-group non-family Enum variables holding elements of that group: `(var_id, elem_to_variant)`.
+    non_family_enums: Vec<Vec<(usize, Vec<u64>)>>,
+    /// Per-group 1D families whose values are BitSets: `(fam_idx, val_group, elem_to_bit, group_mask)`.
+    #[allow(clippy::type_complexity)]
+    coupled_1d_bitsets: Vec<Vec<(usize, usize, Vec<u32>, u64)>>,
+    /// Per-group 1D families whose values are Enums: `fam_idx`.
+    coupled_1d_enums: Vec<Vec<usize>>,
+    /// Per-group 2D `[g, g]` families with `val_kind == None`.
+    coupled_2d_same: Vec<Vec<usize>>,
+    /// Per-group 2D `[g, g2]` / `[g2, g]` families with `val_kind == None`: `(fam_idx, is_first_axis)`.
+    coupled_2d_cross: Vec<Vec<(usize, bool)>>,
+}
+
+impl CompiledSymmetry {
+    fn from_spec(spec: &SymmetrySpec) -> Option<Self> {
+        if !spec.is_active() {
+            return None;
+        }
+        let g_count = spec.groups.len();
+        let group_sizes: Vec<usize> = spec.groups.iter().map(|g| g.elements.len()).collect();
+
+        let var_val_kind: Vec<Option<CompiledValKind>> = spec
+            .var_val_kind
+            .iter()
+            .map(|opt| {
+                opt.as_ref().map(|k| match k {
+                    SymmetryValKind::Enum {
+                        variant_to_group_elem,
+                        elem_to_variant,
+                    } => CompiledValKind::Enum {
+                        variant_to_group_elem: variant_to_group_elem.clone(),
+                        elem_to_variant: elem_to_variant.clone(),
+                    },
+                    SymmetryValKind::BitSet { group, elem_to_bit } => {
+                        let mut group_mask = 0u64;
+                        for &b in elem_to_bit {
+                            if b < 64 {
+                                group_mask |= 1u64 << b;
+                            }
+                        }
+                        CompiledValKind::BitSet {
+                            group: *group,
+                            elem_to_bit: elem_to_bit.clone(),
+                            group_mask,
+                        }
+                    }
+                    SymmetryValKind::PairBitSet {
+                        group,
+                        int_width,
+                        elem_to_slot,
+                    } => {
+                        let chunk_mask = if *int_width >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << *int_width) - 1
+                        };
+                        let mut group_mask = 0u64;
+                        for &slot in elem_to_slot {
+                            let shift = slot as u32 * *int_width;
+                            if shift < 64 {
+                                group_mask |= chunk_mask << shift;
+                            }
+                        }
+                        CompiledValKind::PairBitSet {
+                            group: *group,
+                            int_width: *int_width,
+                            chunk_mask,
+                            group_mask,
+                            elem_to_slot: elem_to_slot.clone(),
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let mut in_family = vec![false; var_val_kind.len()];
+        for fam in &spec.families {
+            for &vid in &fam.var_ids {
+                if vid < in_family.len() {
+                    in_family[vid] = true;
+                }
+            }
+        }
+
+        let mut non_family_val_vars = Vec::new();
+        for (vid, vk) in var_val_kind.iter().enumerate() {
+            if !in_family[vid] && vk.is_some() {
+                non_family_val_vars.push(vid);
+            }
+        }
+
+        if spec.families.is_empty() && non_family_val_vars.is_empty() {
+            return None;
+        }
+
+        let mut all_pure_unary = true;
+        let mut unary_families = vec![Vec::new(); g_count];
+        let mut unary_bitsets = vec![Vec::new(); g_count];
+        let mut unary_pair_bitsets = vec![Vec::new(); g_count];
+        let mut non_family_enums = vec![Vec::new(); g_count];
+        let mut coupled_1d_bitsets = vec![Vec::new(); g_count];
+        let mut coupled_1d_enums = vec![Vec::new(); g_count];
+        let mut coupled_2d_same = vec![Vec::new(); g_count];
+        let mut coupled_2d_cross = vec![Vec::new(); g_count];
+
+        for &vid in &non_family_val_vars {
+            match var_val_kind[vid].as_ref().unwrap() {
+                CompiledValKind::BitSet {
+                    group, elem_to_bit, ..
+                } => {
+                    unary_bitsets[*group].push((vid, elem_to_bit.clone()));
+                }
+                CompiledValKind::PairBitSet {
+                    group,
+                    int_width,
+                    chunk_mask,
+                    elem_to_slot,
+                    ..
+                } => {
+                    unary_pair_bitsets[*group].push((
+                        vid,
+                        *int_width,
+                        *chunk_mask,
+                        elem_to_slot.clone(),
+                    ));
+                }
+                CompiledValKind::Enum {
+                    elem_to_variant, ..
+                } => {
+                    all_pure_unary = false;
+                    for (g, map) in elem_to_variant.iter().enumerate() {
+                        if !map.is_empty() {
+                            non_family_enums[g].push((vid, map.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (fam_idx, fam) in spec.families.iter().enumerate() {
+            let all_val_none = fam.var_ids.iter().all(|&vid| var_val_kind[vid].is_none());
+            if fam.group_axes.len() == 1 {
+                let g = fam.group_axes[0];
+                if all_val_none {
+                    unary_families[g].push(fam_idx);
+                } else {
+                    all_pure_unary = false;
+                    if let Some(&first_vid) = fam.var_ids.first() {
+                        match var_val_kind[first_vid].as_ref() {
+                            Some(CompiledValKind::BitSet {
+                                group,
+                                elem_to_bit,
+                                group_mask,
+                            }) => {
+                                coupled_1d_bitsets[g].push((
+                                    fam_idx,
+                                    *group,
+                                    elem_to_bit.clone(),
+                                    *group_mask,
+                                ));
+                            }
+                            Some(CompiledValKind::Enum { .. }) => {
+                                coupled_1d_enums[g].push(fam_idx);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else {
+                all_pure_unary = false;
+                if fam.group_axes.len() == 2 && all_val_none {
+                    let (g0, g1) = (fam.group_axes[0], fam.group_axes[1]);
+                    if g0 == g1 {
+                        coupled_2d_same[g0].push(fam_idx);
+                    } else {
+                        coupled_2d_cross[g0].push((fam_idx, true));
+                        coupled_2d_cross[g1].push((fam_idx, false));
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            group_sizes,
+            families: spec.families.clone(),
+            var_val_kind,
+            non_family_val_vars,
+            all_pure_unary,
+            unary_families,
+            unary_bitsets,
+            unary_pair_bitsets,
+            non_family_enums,
+            coupled_1d_bitsets,
+            coupled_1d_enums,
+            coupled_2d_same,
+            coupled_2d_cross,
+        })
+    }
+}
+
+#[inline]
+fn permute_scalar_val(raw: u64, kind: &CompiledValKind, perms: &[&[usize]]) -> u64 {
+    match kind {
+        CompiledValKind::Enum {
+            variant_to_group_elem,
+            elem_to_variant,
+        } => {
+            if let Some((g, e)) = variant_to_group_elem.get(raw as usize).copied().flatten() {
+                elem_to_variant[g][perms[g][e]]
+            } else {
+                raw
+            }
+        }
+        CompiledValKind::BitSet {
+            group,
+            elem_to_bit,
+            group_mask,
+        } => {
+            let mut out = raw & !*group_mask;
+            let p = perms[*group];
+            for (e_src, &bit_src) in elem_to_bit.iter().enumerate() {
+                if ((raw >> bit_src) & 1) != 0 {
+                    out |= 1u64 << elem_to_bit[p[e_src]];
+                }
+            }
+            out
+        }
+        CompiledValKind::PairBitSet {
+            group,
+            int_width,
+            chunk_mask,
+            group_mask,
+            elem_to_slot,
+        } => {
+            let mut out = raw & !*group_mask;
+            let p = perms[*group];
+            for (e_src, &slot_src) in elem_to_slot.iter().enumerate() {
+                let chunk = (raw >> (slot_src as u32 * *int_width)) & *chunk_mask;
+                let slot_dst = elem_to_slot[p[e_src]];
+                out |= chunk << (slot_dst as u32 * *int_width);
+            }
+            out
         }
     }
 }
@@ -268,6 +554,7 @@ pub struct NativeEngine<'a> {
     guard_nes: Vec<Vec<(ProgSlice, Vec<usize>)>>,
     invisible: Vec<bool>,
     indep_ratio: f64,
+    symmetry: Option<CompiledSymmetry>,
 }
 
 impl<'a> NativeEngine<'a> {
@@ -436,7 +723,473 @@ impl<'a> NativeEngine<'a> {
             guard_nes,
             invisible,
             indep_ratio,
+            symmetry: CompiledSymmetry::from_spec(&sys.symmetry),
         }
+    }
+    pub fn symmetry_active(&self) -> bool {
+        self.symmetry.is_some()
+    }
+
+    #[inline]
+    fn apply_symmetry_perm<S: StateWords>(
+        &self,
+        sym: &CompiledSymmetry,
+        src: &S,
+        perms: &[&[usize]],
+    ) -> S {
+        let mut dst = src.clone();
+        let src_slice = src.as_slice();
+        let dst_slice = dst.as_mut_slice();
+
+        for &vid in &sym.non_family_val_vars {
+            let raw = self.get_var_slice(src_slice, vid);
+            let kind = sym.var_val_kind[vid].as_ref().unwrap();
+            let v2 = permute_scalar_val(raw, kind, perms);
+            self.set_var_slice(dst_slice, vid, v2);
+        }
+
+        for fam in &sym.families {
+            match fam.group_axes.as_slice() {
+                [g] => {
+                    let p = perms[*g];
+                    for (e_src, &src_vid) in fam.var_ids.iter().enumerate() {
+                        let dst_vid = fam.var_ids[p[e_src]];
+                        let raw = self.get_var_slice(src_slice, src_vid);
+                        let val = match sym.var_val_kind[src_vid].as_ref() {
+                            Some(k) => permute_scalar_val(raw, k, perms),
+                            None => raw,
+                        };
+                        self.set_var_slice(dst_slice, dst_vid, val);
+                    }
+                }
+                [g0, g1] => {
+                    let k1 = sym.group_sizes[*g1];
+                    let p0 = perms[*g0];
+                    let p1 = perms[*g1];
+                    for (e0, &pe0) in p0.iter().enumerate() {
+                        let d0 = pe0 * k1;
+                        let s0 = e0 * k1;
+                        for (e1, &pe1) in p1.iter().enumerate() {
+                            let src_vid = fam.var_ids[s0 + e1];
+                            let dst_vid = fam.var_ids[d0 + pe1];
+                            let raw = self.get_var_slice(src_slice, src_vid);
+                            let val = match sym.var_val_kind[src_vid].as_ref() {
+                                Some(k) => permute_scalar_val(raw, k, perms),
+                                None => raw,
+                            };
+                            self.set_var_slice(dst_slice, dst_vid, val);
+                        }
+                    }
+                }
+                axes => {
+                    let nd = axes.len();
+                    for (flat_src, &src_vid) in fam.var_ids.iter().enumerate() {
+                        let mut rem = flat_src;
+                        let mut coords = [0usize; 8];
+                        for a in (0..nd).rev() {
+                            let sz = sym.group_sizes[axes[a]];
+                            coords[a] = rem % sz;
+                            rem /= sz;
+                        }
+                        let mut flat_dst = 0usize;
+                        for a in 0..nd {
+                            let g = axes[a];
+                            flat_dst = flat_dst * sym.group_sizes[g] + perms[g][coords[a]];
+                        }
+                        let dst_vid = fam.var_ids[flat_dst];
+                        let raw = self.get_var_slice(src_slice, src_vid);
+                        let val = match sym.var_val_kind[src_vid].as_ref() {
+                            Some(k) => permute_scalar_val(raw, k, perms),
+                            None => raw,
+                        };
+                        self.set_var_slice(dst_slice, dst_vid, val);
+                    }
+                }
+            }
+        }
+        dst
+    }
+
+    #[inline]
+    fn cmp_unary_elem(
+        &self,
+        sym: &CompiledSymmetry,
+        g: usize,
+        a: usize,
+        b: usize,
+        words: &[u64],
+    ) -> std::cmp::Ordering {
+        for &fam_idx in &sym.unary_families[g] {
+            let fam = &sym.families[fam_idx];
+            let va = self.get_var_slice(words, fam.var_ids[a]);
+            let vb = self.get_var_slice(words, fam.var_ids[b]);
+            if va != vb {
+                return va.cmp(&vb);
+            }
+        }
+        for (vid, elem_to_bit) in &sym.unary_bitsets[g] {
+            let raw = self.get_var_slice(words, *vid);
+            let ba = (raw >> elem_to_bit[a]) & 1;
+            let bb = (raw >> elem_to_bit[b]) & 1;
+            if ba != bb {
+                return ba.cmp(&bb);
+            }
+        }
+        for (vid, int_width, chunk_mask, elem_to_slot) in &sym.unary_pair_bitsets[g] {
+            let raw = self.get_var_slice(words, *vid);
+            let ca = (raw >> (elem_to_slot[a] as u32 * *int_width)) & *chunk_mask;
+            let cb = (raw >> (elem_to_slot[b] as u32 * *int_width)) & *chunk_mask;
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn canonicalize_state<S: StateWords>(&self, state: &S) -> S {
+        let Some(ref sym) = self.symmetry else {
+            return state.clone();
+        };
+        let words = state.as_slice();
+        let g_count = sym.group_sizes.len();
+
+        // Fast path: pure unary symmetry (e.g. TwoPhaseCommit) -> O(k log k), zero backtracking.
+        if sym.all_pure_unary {
+            if g_count == 1 && sym.group_sizes[0] <= 64 {
+                let k = sym.group_sizes[0];
+                let mut order = [0usize; 64];
+                for (i, slot) in order.iter_mut().take(k).enumerate() {
+                    *slot = i;
+                }
+                order[..k].sort_unstable_by(|&a, &b| self.cmp_unary_elem(sym, 0, a, b, words));
+                let mut perm = [0usize; 64];
+                for (new_pos, &old_e) in order[..k].iter().enumerate() {
+                    perm[old_e] = new_pos;
+                }
+                let perm_refs: [&[usize]; 1] = [&perm[..k]];
+                return self.apply_symmetry_perm(sym, state, &perm_refs);
+            }
+            let mut perms_owned: Vec<Vec<usize>> = Vec::with_capacity(g_count);
+            for (g, &k) in sym.group_sizes.iter().enumerate() {
+                let mut order: Vec<usize> = (0..k).collect();
+                order.sort_unstable_by(|&a, &b| self.cmp_unary_elem(sym, g, a, b, words));
+                let mut perm = vec![0usize; k];
+                for (new_pos, &old_e) in order.iter().enumerate() {
+                    perm[old_e] = new_pos;
+                }
+                perms_owned.push(perm);
+            }
+            let perm_refs: Vec<&[usize]> = perms_owned.iter().map(|v| v.as_slice()).collect();
+            return self.apply_symmetry_perm(sym, state, &perm_refs);
+        }
+
+        // General exact path: equivariant signature partitioning + exact bucket backtracking.
+        let mut orders: Vec<Vec<usize>> = Vec::with_capacity(g_count);
+        let mut buckets: Vec<(usize, usize, usize)> = Vec::new(); // (group, start, end) where end - start > 1
+
+        for (g, &k) in sym.group_sizes.iter().enumerate() {
+            let mut sigs: Vec<Vec<u64>> = (0..k)
+                .map(|e| self.equivariant_elem_sig(sym, g, e, words))
+                .collect();
+            let mut order: Vec<usize> = (0..k).collect();
+            order.sort_unstable_by(|&a, &b| sigs[a].cmp(&sigs[b]));
+
+            let mut start = 0usize;
+            while start < k {
+                let mut end = start + 1;
+                while end < k && sigs[order[end]] == sigs[order[start]] {
+                    end += 1;
+                }
+                if end - start > 1 {
+                    buckets.push((g, start, end));
+                }
+                start = end;
+            }
+            // Drop sigs early.
+            sigs.clear();
+            orders.push(order);
+        }
+
+        let mut perms_scratch: Vec<Vec<usize>> =
+            sym.group_sizes.iter().map(|&k| vec![0usize; k]).collect();
+        let mut best: Option<S> = None;
+
+        self.search_symmetry_buckets(
+            sym,
+            state,
+            &buckets,
+            0,
+            &mut orders,
+            &mut perms_scratch,
+            &mut best,
+        );
+        best.unwrap_or_else(|| state.clone())
+    }
+
+    fn equivariant_elem_sig(
+        &self,
+        sym: &CompiledSymmetry,
+        g: usize,
+        e: usize,
+        words: &[u64],
+    ) -> Vec<u64> {
+        let mut sig = Vec::new();
+        for &fam_idx in &sym.unary_families[g] {
+            let fam = &sym.families[fam_idx];
+            sig.push(self.get_var_slice(words, fam.var_ids[e]));
+        }
+        for (vid, elem_to_bit) in &sym.unary_bitsets[g] {
+            let raw = self.get_var_slice(words, *vid);
+            sig.push((raw >> elem_to_bit[e]) & 1);
+        }
+        for (vid, int_width, chunk_mask, elem_to_slot) in &sym.unary_pair_bitsets[g] {
+            let raw = self.get_var_slice(words, *vid);
+            sig.push((raw >> (elem_to_slot[e] as u32 * *int_width)) & *chunk_mask);
+        }
+        for (vid, elem_to_variant) in &sym.non_family_enums[g] {
+            let raw = self.get_var_slice(words, *vid);
+            sig.push(u64::from(raw == elem_to_variant[e]));
+        }
+        for (fam_idx, val_group, elem_to_bit, group_mask) in &sym.coupled_1d_bitsets[g] {
+            let fam = &sym.families[*fam_idx];
+            let raw = self.get_var_slice(words, fam.var_ids[e]);
+            sig.push((raw & *group_mask).count_ones() as u64);
+            sig.push(raw & !*group_mask);
+            if *val_group == g {
+                sig.push((raw >> elem_to_bit[e]) & 1);
+            }
+        }
+        for &fam_idx in &sym.coupled_1d_enums[g] {
+            let fam = &sym.families[fam_idx];
+            let vid = fam.var_ids[e];
+            let raw = self.get_var_slice(words, vid);
+            let tag = match sym.var_val_kind[vid].as_ref() {
+                Some(CompiledValKind::Enum {
+                    variant_to_group_elem,
+                    ..
+                }) => match variant_to_group_elem.get(raw as usize).copied().flatten() {
+                    Some((vg, ve)) => {
+                        if vg == g && ve == e {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    None => 3 + raw,
+                },
+                _ => raw,
+            };
+            sig.push(tag);
+        }
+        let k = sym.group_sizes[g];
+        for &fam_idx in &sym.coupled_2d_same[g] {
+            let fam = &sym.families[fam_idx];
+            sig.push(self.get_var_slice(words, fam.var_ids[e * k + e]));
+            let mut r_sum = 0u64;
+            let mut r_xor = 0u64;
+            let mut c_sum = 0u64;
+            let mut c_xor = 0u64;
+            for j in 0..k {
+                let rv = self.get_var_slice(words, fam.var_ids[e * k + j]);
+                r_sum = r_sum.wrapping_add(rv);
+                r_xor ^= rv.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let cv = self.get_var_slice(words, fam.var_ids[j * k + e]);
+                c_sum = c_sum.wrapping_add(cv);
+                c_xor ^= cv.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            sig.push(r_sum);
+            sig.push(r_xor);
+            sig.push(c_sum);
+            sig.push(c_xor);
+        }
+        for &(fam_idx, is_first_axis) in &sym.coupled_2d_cross[g] {
+            let fam = &sym.families[fam_idx];
+            let k0 = sym.group_sizes[fam.group_axes[0]];
+            let k1 = sym.group_sizes[fam.group_axes[1]];
+            let mut sum = 0u64;
+            let mut xor_acc = 0u64;
+            if is_first_axis {
+                for j in 0..k1 {
+                    let v = self.get_var_slice(words, fam.var_ids[e * k1 + j]);
+                    sum = sum.wrapping_add(v);
+                    xor_acc ^= v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                }
+            } else {
+                for i in 0..k0 {
+                    let v = self.get_var_slice(words, fam.var_ids[i * k1 + e]);
+                    sum = sum.wrapping_add(v);
+                    xor_acc ^= v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                }
+            }
+            sig.push(sum);
+            sig.push(xor_acc);
+        }
+        sig
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_symmetry_buckets<S: StateWords>(
+        &self,
+        sym: &CompiledSymmetry,
+        state: &S,
+        buckets: &[(usize, usize, usize)],
+        b_idx: usize,
+        orders: &mut [Vec<usize>],
+        perms_scratch: &mut [Vec<usize>],
+        best: &mut Option<S>,
+    ) {
+        if b_idx == buckets.len() {
+            for (g, order) in orders.iter().enumerate() {
+                for (new_pos, &old_e) in order.iter().enumerate() {
+                    perms_scratch[g][old_e] = new_pos;
+                }
+            }
+            let perm_refs: Vec<&[usize]> = perms_scratch.iter().map(|v| v.as_slice()).collect();
+            let cand = self.apply_symmetry_perm(sym, state, &perm_refs);
+            match best {
+                None => *best = Some(cand),
+                Some(ref cur_best) => {
+                    if cand.as_slice() < cur_best.as_slice() {
+                        *best = Some(cand);
+                    }
+                }
+            }
+            return;
+        }
+        let (g, start, end) = buckets[b_idx];
+        self.permute_bucket_slice(
+            sym,
+            state,
+            buckets,
+            b_idx,
+            g,
+            end,
+            start,
+            orders,
+            perms_scratch,
+            best,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn permute_bucket_slice<S: StateWords>(
+        &self,
+        sym: &CompiledSymmetry,
+        state: &S,
+        buckets: &[(usize, usize, usize)],
+        b_idx: usize,
+        g: usize,
+        end: usize,
+        pos: usize,
+        orders: &mut [Vec<usize>],
+        perms_scratch: &mut [Vec<usize>],
+        best: &mut Option<S>,
+    ) {
+        if pos == end {
+            self.search_symmetry_buckets(
+                sym,
+                state,
+                buckets,
+                b_idx + 1,
+                orders,
+                perms_scratch,
+                best,
+            );
+            return;
+        }
+        for i in pos..end {
+            orders[g].swap(pos, i);
+            self.permute_bucket_slice(
+                sym,
+                state,
+                buckets,
+                b_idx,
+                g,
+                end,
+                pos + 1,
+                orders,
+                perms_scratch,
+                best,
+            );
+            orders[g].swap(pos, i);
+        }
+    }
+
+    /// Reconstruct a 100% concrete, step-valid TLA+ counterexample trace from a chain of
+    /// canonicalized states `[c_0, ..., c_d]` (zero permutation jumps between steps).
+    fn concretize_symmetry_trace<S: StateWords>(
+        &self,
+        canon_chain: &[S],
+        violated: &str,
+        is_deadlock: bool,
+    ) -> Vec<TraceStep> {
+        let empty_inputs: [u64; 0] = [];
+        let inits: Vec<S> = self.build_init_states();
+        let Some(mut curr) = inits
+            .into_iter()
+            .find(|init| self.canonicalize_state(init) == canon_chain[0])
+        else {
+            return canon_chain
+                .iter()
+                .map(|st| (None, self.decode_state(st.as_slice())))
+                .collect();
+        };
+
+        let mut trace: Vec<TraceStep> = vec![(None, self.decode_state(curr.as_slice()))];
+
+        for target_canon in &canon_chain[1..] {
+            let curr_slice = curr.as_slice();
+            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
+            let mut matched = None;
+            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
+                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
+                    continue;
+                }
+                let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
+                if self.canonicalize_state(&next) == *target_canon {
+                    matched = Some((a_idx, next));
+                    break;
+                }
+            }
+            let Some((a_idx, next)) = matched else {
+                // Fallback should never happen for a sound symmetric spec.
+                trace.push((
+                    Some("symmetry-step".to_string()),
+                    self.decode_state(target_canon.as_slice()),
+                ));
+                curr = target_canon.clone();
+                continue;
+            };
+            trace.push((
+                Some(self.sys.actions[a_idx].name.clone()),
+                self.decode_state(next.as_slice()),
+            ));
+            curr = next;
+        }
+
+        if !is_deadlock {
+            let curr_slice = curr.as_slice();
+            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
+            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
+                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
+                    continue;
+                }
+                let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
+                if self
+                    .check_transition_properties(curr_slice, next.as_slice(), &empty_inputs)
+                    .as_deref()
+                    == Some(violated)
+                {
+                    trace.push((
+                        Some(self.sys.actions[a_idx].name.clone()),
+                        self.decode_state(next.as_slice()),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        trace
     }
 
     #[inline(always)]
@@ -791,8 +1544,13 @@ impl<'a> NativeEngine<'a> {
         }
     }
 
-    fn should_use_por(&self, opts: &NativeOptions, want_liveness: bool) -> bool {
-        if !opts.enable_por || want_liveness || opts.low_mem {
+    fn should_use_por(
+        &self,
+        opts: &NativeOptions,
+        want_liveness: bool,
+        use_symmetry: bool,
+    ) -> bool {
+        if !opts.enable_por || want_liveness || opts.low_mem || use_symmetry {
             return false;
         }
         if opts.force_por {
@@ -824,27 +1582,36 @@ impl<'a> NativeEngine<'a> {
             return self.run_swarm::<S>(opts);
         }
         let want_liveness = opts.check_liveness && !self.liveness.is_empty() && !opts.low_mem;
+        let use_symmetry = opts.enable_symmetry && self.symmetry.is_some() && !want_liveness;
         if opts.low_mem {
-            return self.run_bfs_low_mem::<S>(opts);
+            return self.run_bfs_low_mem::<S>(opts, use_symmetry);
         }
-        let use_por = self.should_use_por(opts, want_liveness);
+        let use_por = self.should_use_por(opts, want_liveness, use_symmetry);
         if want_liveness {
             self.run_bfs_with_liveness::<S>(opts)
         } else if !use_por && opts.workers > 1 {
-            self.run_bfs_parallel::<S>(opts)
+            self.run_bfs_parallel::<S>(opts, use_symmetry)
         } else {
-            self.run_bfs_single::<S>(opts, use_por)
+            self.run_bfs_single::<S>(opts, use_por, use_symmetry)
         }
     }
 
     // ==================== LOW-RAM 128-BIT FINGERPRINT PARALLEL BFS ====================
 
-    fn run_bfs_low_mem<S: StateWords>(&self, opts: &NativeOptions) -> NativeOutcome {
+    fn run_bfs_low_mem<S: StateWords>(
+        &self,
+        opts: &NativeOptions,
+        use_symmetry: bool,
+    ) -> NativeOutcome {
         const NUM_SHARDS: usize = 64;
         let t0 = Instant::now();
         let inits: Vec<S> = self.build_init_states();
         let empty_inputs: [u64; 0] = [];
-        let mode_label = "low-mem-bfs";
+        let mode_label = if use_symmetry {
+            "low-mem-bfs+sym"
+        } else {
+            "low-mem-bfs"
+        };
 
         let shards: Vec<Mutex<FxHashSet<(u64, u64)>>> = (0..NUM_SHARDS)
             .map(|_| Mutex::new(FxHashSet::with_hasher(FxBuildHasher::default())))
@@ -866,10 +1633,15 @@ impl<'a> NativeEngine<'a> {
                     },
                 };
             }
-            let fp = fp128_words(init.as_slice());
+            let key = if use_symmetry {
+                self.canonicalize_state(&init)
+            } else {
+                init
+            };
+            let fp = fp128_words(key.as_slice());
             let s_idx = (fp.0 as usize) & (NUM_SHARDS - 1);
             if shards[s_idx].lock().unwrap().insert(fp) {
-                curr_level.push(init);
+                curr_level.push(key);
             }
         }
 
@@ -943,9 +1715,14 @@ impl<'a> NativeEngine<'a> {
                                     break;
                                 }
 
-                                let fp = fp128_words(next.as_slice());
+                                let key = if use_symmetry {
+                                    self.canonicalize_state(&next)
+                                } else {
+                                    next
+                                };
+                                let fp = fp128_words(key.as_slice());
                                 let shard_id = (fp.0 as usize) & (NUM_SHARDS - 1);
-                                shard_batches[shard_id].push((fp, next));
+                                shard_batches[shard_id].push((fp, key));
                             }
 
                             if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
@@ -991,7 +1768,8 @@ impl<'a> NativeEngine<'a> {
                 drop(curr_level);
                 drop(next_chunks);
                 drop(shards);
-                let trace = self.recover_shortest_trace(&curr, depth, last_step);
+                let trace =
+                    self.recover_shortest_trace(&curr, depth, last_step, use_symmetry, &violated);
                 return NativeOutcome::Unsafe {
                     violated_property: violated,
                     trace,
@@ -1177,6 +1955,7 @@ impl<'a> NativeEngine<'a> {
                     0,
                     t0,
                     mode_label,
+                    false,
                 );
             }
 
@@ -1549,11 +2328,22 @@ impl<'a> NativeEngine<'a> {
         best
     }
 
-    fn run_bfs_single<S: StateWords>(&self, opts: &NativeOptions, use_por: bool) -> NativeOutcome {
+    fn run_bfs_single<S: StateWords>(
+        &self,
+        opts: &NativeOptions,
+        use_por: bool,
+        use_symmetry: bool,
+    ) -> NativeOutcome {
         let t0 = Instant::now();
         let inits: Vec<S> = self.build_init_states();
         let empty_inputs = Vec::new();
-        let mode_label = if use_por { "bfs+por" } else { "bfs" };
+        let mode_label = if use_por {
+            "bfs+por"
+        } else if use_symmetry {
+            "bfs+sym"
+        } else {
+            "bfs"
+        };
 
         let mut visited: FxHashSet<S> = FxHashSet::with_hasher(FxBuildHasher::default());
         let mut states: Vec<S> = Vec::new();
@@ -1576,8 +2366,13 @@ impl<'a> NativeEngine<'a> {
                     },
                 };
             }
-            if visited.insert(init.clone()) {
-                states.push(init);
+            let key = if use_symmetry {
+                self.canonicalize_state(&init)
+            } else {
+                init
+            };
+            if visited.insert(key.clone()) {
+                states.push(key);
                 parents.push((u32::MAX, u16::MAX));
             }
         }
@@ -1617,6 +2412,7 @@ impl<'a> NativeEngine<'a> {
                         por_reductions,
                         t0,
                         mode_label,
+                        use_symmetry,
                     );
                 }
                 let ample =
@@ -1645,6 +2441,7 @@ impl<'a> NativeEngine<'a> {
                             por_reductions,
                             t0,
                             mode_label,
+                            use_symmetry,
                         );
                     }
                     if visited.insert(next.clone()) {
@@ -1679,14 +2476,20 @@ impl<'a> NativeEngine<'a> {
                             por_reductions,
                             t0,
                             mode_label,
+                            use_symmetry,
                         );
                     }
-                    if visited.insert(next.clone()) {
+                    let key = if use_symmetry {
+                        self.canonicalize_state(&next)
+                    } else {
+                        next
+                    };
+                    if visited.insert(key.clone()) {
                         if visited.len() >= opts.max_states {
                             hit_limit = true;
                             break;
                         }
-                        states.push(next);
+                        states.push(key);
                         parents.push((curr_idx as u32, a_idx as u16));
                     }
                 }
@@ -1702,6 +2505,7 @@ impl<'a> NativeEngine<'a> {
                         por_reductions,
                         t0,
                         mode_label,
+                        use_symmetry,
                     );
                 }
             }
@@ -1740,27 +2544,39 @@ impl<'a> NativeEngine<'a> {
         por_reductions: usize,
         t0: Instant,
         mode: &'static str,
+        use_symmetry: bool,
     ) -> NativeOutcome {
-        let mut chain: Vec<(Option<String>, S)> = match last_step {
-            Some((a_idx, next)) => vec![(Some(self.sys.actions[a_idx].name.clone()), next)],
-            None => Vec::new(),
-        };
-        let mut p = curr_idx as u32;
-        while p != u32::MAX {
-            let (prev_p, prev_act) = parents[p as usize];
-            let act_name = if prev_act == u16::MAX {
-                None
-            } else {
-                Some(self.sys.actions[prev_act as usize].name.clone())
+        let trace = if use_symmetry {
+            let mut canon_chain: Vec<S> = Vec::new();
+            let mut p = curr_idx as u32;
+            while p != u32::MAX {
+                canon_chain.push(states[p as usize].clone());
+                p = parents[p as usize].0;
+            }
+            canon_chain.reverse();
+            self.concretize_symmetry_trace(&canon_chain, &violated, last_step.is_none())
+        } else {
+            let mut chain: Vec<(Option<String>, S)> = match last_step {
+                Some((a_idx, next)) => vec![(Some(self.sys.actions[a_idx].name.clone()), next)],
+                None => Vec::new(),
             };
-            chain.push((act_name, states[p as usize].clone()));
-            p = prev_p;
-        }
-        chain.reverse();
-        let trace = chain
-            .into_iter()
-            .map(|(act, st)| (act, self.decode_state(st.as_slice())))
-            .collect();
+            let mut p = curr_idx as u32;
+            while p != u32::MAX {
+                let (prev_p, prev_act) = parents[p as usize];
+                let act_name = if prev_act == u16::MAX {
+                    None
+                } else {
+                    Some(self.sys.actions[prev_act as usize].name.clone())
+                };
+                chain.push((act_name, states[p as usize].clone()));
+                p = prev_p;
+            }
+            chain.reverse();
+            chain
+                .into_iter()
+                .map(|(act, st)| (act, self.decode_state(st.as_slice())))
+                .collect()
+        };
         NativeOutcome::Unsafe {
             violated_property: violated,
             trace,
@@ -1776,12 +2592,20 @@ impl<'a> NativeEngine<'a> {
         }
     }
 
-    fn run_bfs_parallel<S: StateWords>(&self, opts: &NativeOptions) -> NativeOutcome {
+    fn run_bfs_parallel<S: StateWords>(
+        &self,
+        opts: &NativeOptions,
+        use_symmetry: bool,
+    ) -> NativeOutcome {
         const NUM_SHARDS: usize = 64;
         let t0 = Instant::now();
         let inits: Vec<S> = self.build_init_states();
         let empty_inputs: [u64; 0] = [];
-        let mode_label = "parallel-bfs";
+        let mode_label = if use_symmetry {
+            "parallel-bfs+sym"
+        } else {
+            "parallel-bfs"
+        };
 
         let shards: Vec<Mutex<FxHashSet<S>>> = (0..NUM_SHARDS)
             .map(|_| Mutex::new(FxHashSet::with_hasher(FxBuildHasher::default())))
@@ -1803,9 +2627,14 @@ impl<'a> NativeEngine<'a> {
                     },
                 };
             }
-            let s_idx = (hash_words(init.as_slice()) as usize) & (NUM_SHARDS - 1);
-            if shards[s_idx].lock().unwrap().insert(init.clone()) {
-                level0.push((init, u32::MAX, u16::MAX));
+            let key = if use_symmetry {
+                self.canonicalize_state(&init)
+            } else {
+                init
+            };
+            let s_idx = (hash_words(key.as_slice()) as usize) & (NUM_SHARDS - 1);
+            if shards[s_idx].lock().unwrap().insert(key.clone()) {
+                level0.push((key, u32::MAX, u16::MAX));
             }
         }
 
@@ -1889,9 +2718,14 @@ impl<'a> NativeEngine<'a> {
                                     break;
                                 }
 
+                                let key = if use_symmetry {
+                                    self.canonicalize_state(&next)
+                                } else {
+                                    next
+                                };
                                 let shard_id =
-                                    (hash_words(next.as_slice()) as usize) & (NUM_SHARDS - 1);
-                                shard_batches[shard_id].push((next, curr_idx, a_idx as u16));
+                                    (hash_words(key.as_slice()) as usize) & (NUM_SHARDS - 1);
+                                shard_batches[shard_id].push((key, curr_idx, a_idx as u16));
                             }
 
                             if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
@@ -1935,30 +2769,44 @@ impl<'a> NativeEngine<'a> {
             });
 
             if let Some((violated, curr_idx, last_step)) = violation.lock().unwrap().take() {
-                let mut chain: Vec<(Option<String>, S)> = match last_step {
-                    Some((a_idx, next)) => {
-                        vec![(Some(self.sys.actions[a_idx].name.clone()), next)]
+                let trace = if use_symmetry {
+                    let mut canon_chain: Vec<S> = Vec::new();
+                    let mut d = levels.len();
+                    let mut idx = curr_idx;
+                    while d > 0 {
+                        d -= 1;
+                        let (ref st, parent_idx, _) = levels[d][idx];
+                        canon_chain.push(st.clone());
+                        idx = parent_idx as usize;
                     }
-                    None => Vec::new(),
-                };
-                let mut d = levels.len();
-                let mut idx = curr_idx;
-                while d > 0 {
-                    d -= 1;
-                    let (ref st, parent_idx, act_id) = levels[d][idx];
-                    let act_name = if act_id == u16::MAX {
-                        None
-                    } else {
-                        Some(self.sys.actions[act_id as usize].name.clone())
+                    canon_chain.reverse();
+                    self.concretize_symmetry_trace(&canon_chain, &violated, last_step.is_none())
+                } else {
+                    let mut chain: Vec<(Option<String>, S)> = match last_step {
+                        Some((a_idx, next)) => {
+                            vec![(Some(self.sys.actions[a_idx].name.clone()), next)]
+                        }
+                        None => Vec::new(),
                     };
-                    chain.push((act_name, st.clone()));
-                    idx = parent_idx as usize;
-                }
-                chain.reverse();
-                let trace = chain
-                    .into_iter()
-                    .map(|(act, st)| (act, self.decode_state(st.as_slice())))
-                    .collect();
+                    let mut d = levels.len();
+                    let mut idx = curr_idx;
+                    while d > 0 {
+                        d -= 1;
+                        let (ref st, parent_idx, act_id) = levels[d][idx];
+                        let act_name = if act_id == u16::MAX {
+                            None
+                        } else {
+                            Some(self.sys.actions[act_id as usize].name.clone())
+                        };
+                        chain.push((act_name, st.clone()));
+                        idx = parent_idx as usize;
+                    }
+                    chain.reverse();
+                    chain
+                        .into_iter()
+                        .map(|(act, st)| (act, self.decode_state(st.as_slice())))
+                        .collect()
+                };
 
                 return NativeOutcome::Unsafe {
                     violated_property: violated,
@@ -2096,6 +2944,8 @@ impl<'a> NativeEngine<'a> {
         target: &S,
         max_depth: usize,
         last_step: Option<(usize, S)>,
+        use_symmetry: bool,
+        violated: &str,
     ) -> Vec<TraceStep> {
         const RECOVERY_CAP: usize = 2_000_000;
         let empty_inputs: [u64; 0] = [];
@@ -2105,8 +2955,16 @@ impl<'a> NativeEngine<'a> {
         let mut levels: Vec<Vec<(S, u32, u16)>> = Vec::new();
         let mut init_level = Vec::new();
         for init in inits {
-            if &init == target {
-                let mut trace = vec![(None, self.decode_state(init.as_slice()))];
+            let key = if use_symmetry {
+                self.canonicalize_state(&init)
+            } else {
+                init
+            };
+            if &key == target {
+                if use_symmetry {
+                    return self.concretize_symmetry_trace(&[key], violated, last_step.is_none());
+                }
+                let mut trace = vec![(None, self.decode_state(key.as_slice()))];
                 if let Some((a_idx, next)) = last_step {
                     trace.push((
                         Some(self.sys.actions[a_idx].name.clone()),
@@ -2115,8 +2973,8 @@ impl<'a> NativeEngine<'a> {
                 }
                 return trace;
             }
-            if visited.insert(init.clone()) {
-                init_level.push((init, u32::MAX, u16::MAX));
+            if visited.insert(key.clone()) {
+                init_level.push((key, u32::MAX, u16::MAX));
             }
         }
         levels.push(init_level);
@@ -2133,20 +2991,43 @@ impl<'a> NativeEngine<'a> {
                     if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
                         continue;
                     }
-                    let next = self.apply_action_into(curr, a_idx, &empty_inputs);
-                    if &next == target {
-                        next_level.push((next, curr_idx as u32, a_idx as u16));
+                    let raw_next = self.apply_action_into(curr, a_idx, &empty_inputs);
+                    let key = if use_symmetry {
+                        self.canonicalize_state(&raw_next)
+                    } else {
+                        raw_next
+                    };
+                    if &key == target {
+                        next_level.push((key, curr_idx as u32, a_idx as u16));
                         found_at = Some((levels.len(), next_level.len() - 1));
                         break 'outer;
                     }
-                    if visited.len() < RECOVERY_CAP && visited.insert(next.clone()) {
-                        next_level.push((next, curr_idx as u32, a_idx as u16));
+                    if visited.len() < RECOVERY_CAP && visited.insert(key.clone()) {
+                        next_level.push((key, curr_idx as u32, a_idx as u16));
                     }
                 }
             }
 
             levels.push(next_level);
             if let Some((mut lv, mut idx)) = found_at {
+                if use_symmetry {
+                    let mut canon_chain: Vec<S> = Vec::new();
+                    loop {
+                        let (ref st, parent_idx, _) = levels[lv][idx];
+                        canon_chain.push(st.clone());
+                        if lv == 0 {
+                            break;
+                        }
+                        lv -= 1;
+                        idx = parent_idx as usize;
+                    }
+                    canon_chain.reverse();
+                    return self.concretize_symmetry_trace(
+                        &canon_chain,
+                        violated,
+                        last_step.is_none(),
+                    );
+                }
                 let mut chain: Vec<(Option<String>, S)> = match last_step {
                     Some((a_idx, next)) => {
                         vec![(Some(self.sys.actions[a_idx].name.clone()), next)]

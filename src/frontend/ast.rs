@@ -178,4 +178,5 @@ pub struct ConfigAst {
     pub properties: Vec<String>,
     pub constants: BTreeMap<String, ConstValue>,
     pub check_deadlock: Option<bool>,
+    pub symmetry: Option<String>,
 }

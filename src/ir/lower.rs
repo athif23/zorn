@@ -5,7 +5,7 @@ use crate::frontend::ast::{
 };
 use crate::ir::{
     FairnessGroup, FlatAction, FlatBinOp, FlatExpr, FlatInput, FlatSystem, FlatVar,
-    LivenessProperty, ScalarType,
+    LivenessProperty, ScalarType, SymmetryGroup, SymmetrySpec, SymmetryValKind, SymmetryVarFamily,
 };
 
 #[derive(Debug, Clone)]
@@ -209,6 +209,7 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        collect_value_used_model_sets(module, &finite_sets, &mut all_strings);
         let enum_ty = ScalarType::Enum(all_strings.into_iter().collect());
         let inferred_set_types = infer_empty_set_types(module, &finite_sets, &default_universe);
 
@@ -390,6 +391,8 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        let symmetry = self.build_symmetry_spec(&init_name, &next_name)?;
+
         Ok(FlatSystem {
             module_name: self.module.name.clone(),
             vars: self.vars,
@@ -402,7 +405,523 @@ impl<'a> Lowerer<'a> {
             liveness_properties,
             skipped_properties,
             check_deadlock: self.config.check_deadlock,
+            symmetry,
         })
+    }
+    fn build_symmetry_spec(
+        &self,
+        init_name: &str,
+        next_name: &str,
+    ) -> Result<SymmetrySpec, String> {
+        let Some(sym_name) = self.config.symmetry.as_deref() else {
+            return Ok(SymmetrySpec::default());
+        };
+        let sym_def = self
+            .defs
+            .get(sym_name)
+            .ok_or_else(|| format!("SYMMETRY operator '{}' not found", sym_name))?;
+
+        let mut raw_groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut visited_ops = BTreeSet::new();
+        visited_ops.insert(sym_name.to_string());
+        if let Err(reason) =
+            self.extract_symmetry_groups(&sym_def.body, &mut raw_groups, &mut visited_ops)
+        {
+            return Ok(SymmetrySpec {
+                disabled_reason: Some(reason),
+                ..Default::default()
+            });
+        }
+
+        // Keep only groups of size >= 2 (size 0/1 has trivial identity symmetry).
+        let mut groups: Vec<SymmetryGroup> = Vec::new();
+        let mut seen_elems: BTreeSet<String> = BTreeSet::new();
+        for (gname, elems) in raw_groups {
+            if elems.len() < 2 {
+                continue;
+            }
+            for e in &elems {
+                if e.parse::<i64>().is_ok() {
+                    return Ok(SymmetrySpec {
+                        disabled_reason: Some(format!(
+                            "SYMMETRY group '{}' contains numeric element '{}' (ordered integers cannot be permuted safely)",
+                            gname, e
+                        )),
+                        ..Default::default()
+                    });
+                }
+                if !seen_elems.insert(e.clone()) {
+                    return Ok(SymmetrySpec {
+                        disabled_reason: Some(format!(
+                            "SYMMETRY element '{}' appears in multiple symmetry groups",
+                            e
+                        )),
+                        ..Default::default()
+                    });
+                }
+            }
+            groups.push(SymmetryGroup {
+                name: gname,
+                elements: elems,
+            });
+        }
+
+        if groups.is_empty() {
+            return Ok(SymmetrySpec::default());
+        }
+
+        // Compile-time soundness guard: reject SYMMETRY if Init, Next, INVARIANTS, or PROPERTIES
+        // directly reference a concrete element of a symmetry group as a literal.
+        let mut roots: Vec<&str> = Vec::new();
+        if !init_name.is_empty() {
+            roots.push(init_name);
+        }
+        if !next_name.is_empty() {
+            roots.push(next_name);
+        }
+        for inv in &self.config.invariants {
+            roots.push(inv.as_str());
+        }
+        for prop in &self.config.properties {
+            roots.push(prop.as_str());
+        }
+        let mut checked_ops = BTreeSet::new();
+        checked_ops.insert(sym_name.to_string());
+        for root in roots {
+            if let Some(bad_elem) =
+                self.find_hardcoded_sym_elem(root, &seen_elems, &mut checked_ops)
+            {
+                return Ok(SymmetrySpec {
+                    disabled_reason: Some(format!(
+                        "SYMMETRY element '{}' is referenced directly in '{}'; disabling SYMMETRY for soundness",
+                        bad_elem, root
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Collect SymmetryVarFamily entries by walking every VarLayout tree.
+        #[allow(clippy::type_complexity)]
+        let mut family_map: BTreeMap<
+            (Vec<String>, Vec<usize>),
+            BTreeMap<Vec<usize>, usize>,
+        > = BTreeMap::new();
+        for (vname, layout) in &self.layouts {
+            let mut non_sym_path = vec![vname.clone()];
+            let mut group_axes = Vec::new();
+            let mut coords = Vec::new();
+            collect_layout_sym_families(
+                layout,
+                &groups,
+                &mut non_sym_path,
+                &mut group_axes,
+                &mut coords,
+                &mut family_map,
+            );
+        }
+
+        let mut families = Vec::new();
+        for ((_, group_axes), coord_map) in family_map {
+            if group_axes.is_empty() {
+                continue;
+            }
+            let total: usize = group_axes
+                .iter()
+                .map(|&g| groups[g].elements.len())
+                .product();
+            if coord_map.len() != total {
+                continue;
+            }
+            let mut var_ids = vec![usize::MAX; total];
+            for (coord, vid) in coord_map {
+                let mut flat_idx = 0usize;
+                for (a, &e_idx) in coord.iter().enumerate() {
+                    flat_idx = flat_idx * groups[group_axes[a]].elements.len() + e_idx;
+                }
+                var_ids[flat_idx] = vid;
+            }
+            if var_ids.iter().all(|&id| id != usize::MAX) {
+                families.push(SymmetryVarFamily {
+                    group_axes,
+                    var_ids,
+                });
+            }
+        }
+
+        // Compute per-FlatVar scalar value permutation metadata.
+        let mut var_val_kind = Vec::with_capacity(self.vars.len());
+        for v in &self.vars {
+            let kind = match &v.ty {
+                ScalarType::Enum(variants) => {
+                    let mut variant_to_group_elem = vec![None; variants.len()];
+                    let mut elem_to_variant = vec![Vec::new(); groups.len()];
+                    let mut any_match = false;
+                    for (g_idx, grp) in groups.iter().enumerate() {
+                        let mut mapping = Vec::with_capacity(grp.elements.len());
+                        let mut all_present = true;
+                        for e in &grp.elements {
+                            if let Some(pos) = variants.iter().position(|x| x == e) {
+                                mapping.push(pos as u64);
+                            } else {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                        if all_present {
+                            any_match = true;
+                            for (e_idx, &v_idx) in mapping.iter().enumerate() {
+                                variant_to_group_elem[v_idx as usize] = Some((g_idx, e_idx));
+                            }
+                            elem_to_variant[g_idx] = mapping;
+                        }
+                    }
+                    if any_match {
+                        Some(SymmetryValKind::Enum {
+                            variant_to_group_elem,
+                            elem_to_variant,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ScalarType::BitSet(universe) => {
+                    let mut found = None;
+                    for (g_idx, grp) in groups.iter().enumerate() {
+                        let mut elem_to_bit = Vec::with_capacity(grp.elements.len());
+                        let mut all_present = true;
+                        for e in &grp.elements {
+                            if let Some(pos) = universe.iter().position(|x| x == e) {
+                                elem_to_bit.push(pos as u32);
+                            } else {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                        if all_present {
+                            found = Some(SymmetryValKind::BitSet {
+                                group: g_idx,
+                                elem_to_bit,
+                            });
+                            break;
+                        }
+                    }
+                    found
+                }
+                ScalarType::PairBitSet {
+                    int_width,
+                    universe,
+                } => {
+                    let mut found = None;
+                    for (g_idx, grp) in groups.iter().enumerate() {
+                        let mut elem_to_slot = Vec::with_capacity(grp.elements.len());
+                        let mut all_present = true;
+                        for e in &grp.elements {
+                            if let Some(pos) = universe.iter().position(|x| x == e) {
+                                elem_to_slot.push(pos);
+                            } else {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                        if all_present {
+                            found = Some(SymmetryValKind::PairBitSet {
+                                group: g_idx,
+                                int_width: *int_width,
+                                elem_to_slot,
+                            });
+                            break;
+                        }
+                    }
+                    found
+                }
+                ScalarType::Bool | ScalarType::UInt(_) | ScalarType::IntBitSet(_) => None,
+            };
+            var_val_kind.push(kind);
+        }
+
+        Ok(SymmetrySpec {
+            groups,
+            var_val_kind,
+            families,
+            disabled_reason: None,
+        })
+    }
+
+    fn extract_symmetry_groups(
+        &self,
+        expr: &Expr,
+        out: &mut Vec<(String, Vec<String>)>,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        match expr {
+            Expr::Call { name, args } if name == "Permutations" && args.len() == 1 => {
+                let gname = match &args[0] {
+                    Expr::Ident(s) => s.clone(),
+                    _ => "SYMMETRY".to_string(),
+                };
+                let elems = self.try_expand_static_set(&args[0]).ok_or_else(|| {
+                    format!("Cannot expand finite set inside Permutations({})", gname)
+                })?;
+                out.push((gname, elems));
+                Ok(())
+            }
+            Expr::Binary {
+                op: BinOp::SetCup,
+                lhs,
+                rhs,
+            } => {
+                self.extract_symmetry_groups(lhs, out, visited)?;
+                self.extract_symmetry_groups(rhs, out, visited)
+            }
+            Expr::BigUnion(inner) => match inner.as_ref() {
+                Expr::SetEnum(items) => {
+                    for item in items {
+                        self.extract_symmetry_groups(item, out, visited)?;
+                    }
+                    Ok(())
+                }
+                other => Err(format!(
+                    "Unsupported UNION expression inside SYMMETRY: {:?}",
+                    other
+                )),
+            },
+            Expr::Ident(op_name) => {
+                if !visited.insert(op_name.clone()) {
+                    return Ok(());
+                }
+                if let Some(def) = self.defs.get(op_name) {
+                    if def.params.is_empty() {
+                        return self.extract_symmetry_groups(&def.body, out, visited);
+                    }
+                }
+                Err(format!(
+                    "Unsupported SYMMETRY operator reference '{}'",
+                    op_name
+                ))
+            }
+            other => Err(format!(
+                "Unsupported SYMMETRY expression (expected Permutations(S) or union of Permutations): {:?}",
+                other
+            )),
+        }
+    }
+
+    fn find_hardcoded_sym_elem(
+        &self,
+        op_name: &str,
+        sym_elems: &BTreeSet<String>,
+        visited_ops: &mut BTreeSet<String>,
+    ) -> Option<String> {
+        if self.finite_sets.contains_key(op_name) || !visited_ops.insert(op_name.to_string()) {
+            return None;
+        }
+        let def = self.defs.get(op_name)?;
+        let mut bound: BTreeSet<String> = def.params.iter().cloned().collect();
+        self.scan_expr_for_sym_elem(&def.body, sym_elems, &mut bound, visited_ops)
+    }
+
+    fn scan_expr_for_sym_elem(
+        &self,
+        expr: &Expr,
+        sym_elems: &BTreeSet<String>,
+        bound: &mut BTreeSet<String>,
+        visited_ops: &mut BTreeSet<String>,
+    ) -> Option<String> {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::At | Expr::Prime(_) => None,
+            Expr::Str(s) => {
+                if sym_elems.contains(s) {
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            }
+            Expr::Ident(id) => {
+                if bound.contains(id) {
+                    return None;
+                }
+                if sym_elems.contains(id) {
+                    return Some(id.clone());
+                }
+                if !self.finite_sets.contains_key(id) && self.defs.contains_key(id) {
+                    return self.find_hardcoded_sym_elem(id, sym_elems, visited_ops);
+                }
+                None
+            }
+            Expr::Tuple(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
+                for x in xs {
+                    if let Some(e) = self.scan_expr_for_sym_elem(x, sym_elems, bound, visited_ops) {
+                        return Some(e);
+                    }
+                }
+                None
+            }
+            Expr::Subset(x)
+            | Expr::Domain(x)
+            | Expr::BigUnion(x)
+            | Expr::Enabled(x)
+            | Expr::AlwaysEventually(x)
+            | Expr::Eventually(x)
+            | Expr::AlwaysAction { body: x, .. }
+            | Expr::WeakFairness { action: x, .. }
+            | Expr::StrongFairness { action: x, .. }
+            | Expr::Unary { expr: x, .. }
+            | Expr::FieldAccess { base: x, .. } => {
+                self.scan_expr_for_sym_elem(x, sym_elems, bound, visited_ops)
+            }
+            Expr::Binary { lhs, rhs, .. }
+            | Expr::Range { lo: lhs, hi: rhs }
+            | Expr::FuncSet {
+                domain: lhs,
+                codomain: rhs,
+            }
+            | Expr::FuncApp {
+                func: lhs,
+                arg: rhs,
+            } => self
+                .scan_expr_for_sym_elem(lhs, sym_elems, bound, visited_ops)
+                .or_else(|| self.scan_expr_for_sym_elem(rhs, sym_elems, bound, visited_ops)),
+            Expr::If {
+                cond,
+                then_br,
+                else_br,
+            } => self
+                .scan_expr_for_sym_elem(cond, sym_elems, bound, visited_ops)
+                .or_else(|| self.scan_expr_for_sym_elem(then_br, sym_elems, bound, visited_ops))
+                .or_else(|| self.scan_expr_for_sym_elem(else_br, sym_elems, bound, visited_ops)),
+            Expr::Case { arms, other } => {
+                for (c, v) in arms {
+                    if let Some(e) = self
+                        .scan_expr_for_sym_elem(c, sym_elems, bound, visited_ops)
+                        .or_else(|| self.scan_expr_for_sym_elem(v, sym_elems, bound, visited_ops))
+                    {
+                        return Some(e);
+                    }
+                }
+                other
+                    .as_ref()
+                    .and_then(|o| self.scan_expr_for_sym_elem(o, sym_elems, bound, visited_ops))
+            }
+            Expr::Record(fields) | Expr::RecordSet(fields) => {
+                for (_, v) in fields {
+                    if let Some(e) = self.scan_expr_for_sym_elem(v, sym_elems, bound, visited_ops) {
+                        return Some(e);
+                    }
+                }
+                None
+            }
+            Expr::Call { name, args } => {
+                for a in args {
+                    if let Some(e) = self.scan_expr_for_sym_elem(a, sym_elems, bound, visited_ops) {
+                        return Some(e);
+                    }
+                }
+                if !self.finite_sets.contains_key(name) && self.defs.contains_key(name) {
+                    return self.find_hardcoded_sym_elem(name, sym_elems, visited_ops);
+                }
+                None
+            }
+            Expr::SetFilter { var, domain, pred } => {
+                if let Some(e) = self.scan_expr_for_sym_elem(domain, sym_elems, bound, visited_ops)
+                {
+                    return Some(e);
+                }
+                let inserted = bound.insert(var.clone());
+                let res = self.scan_expr_for_sym_elem(pred, sym_elems, bound, visited_ops);
+                if inserted {
+                    bound.remove(var);
+                }
+                res
+            }
+            Expr::Exists { var, domain, body }
+            | Expr::Forall { var, domain, body }
+            | Expr::FuncConstruct { var, domain, body }
+            | Expr::Choose { var, domain, body } => {
+                if let Some(e) = self.scan_expr_for_sym_elem(domain, sym_elems, bound, visited_ops)
+                {
+                    return Some(e);
+                }
+                let inserted = bound.insert(var.clone());
+                let res = self.scan_expr_for_sym_elem(body, sym_elems, bound, visited_ops);
+                if inserted {
+                    bound.remove(var);
+                }
+                res
+            }
+            Expr::SetMap { body, binders } => {
+                let mut inserted = Vec::new();
+                for (v, dom) in binders {
+                    if let Some(e) = self.scan_expr_for_sym_elem(dom, sym_elems, bound, visited_ops)
+                    {
+                        for iv in inserted {
+                            bound.remove(&iv);
+                        }
+                        return Some(e);
+                    }
+                    if bound.insert(v.clone()) {
+                        inserted.push(v.clone());
+                    }
+                }
+                let res = self.scan_expr_for_sym_elem(body, sym_elems, bound, visited_ops);
+                for iv in inserted {
+                    bound.remove(&iv);
+                }
+                res
+            }
+            Expr::Let { defs, body } => {
+                let mut added_names = Vec::new();
+                for d in defs {
+                    if bound.insert(d.name.clone()) {
+                        added_names.push(d.name.clone());
+                    }
+                }
+                for d in defs {
+                    let mut p_added = Vec::new();
+                    for p in &d.params {
+                        if bound.insert(p.clone()) {
+                            p_added.push(p.clone());
+                        }
+                    }
+                    let res = self.scan_expr_for_sym_elem(&d.body, sym_elems, bound, visited_ops);
+                    for p in p_added {
+                        bound.remove(&p);
+                    }
+                    if res.is_some() {
+                        for n in added_names {
+                            bound.remove(&n);
+                        }
+                        return res;
+                    }
+                }
+                let res = self.scan_expr_for_sym_elem(body, sym_elems, bound, visited_ops);
+                for n in added_names {
+                    bound.remove(&n);
+                }
+                res
+            }
+            Expr::FuncExcept { base, updates } => {
+                if let Some(e) = self.scan_expr_for_sym_elem(base, sym_elems, bound, visited_ops) {
+                    return Some(e);
+                }
+                for (steps, val) in updates {
+                    for st in steps {
+                        if let ExceptStep::Index(idx_e) = st {
+                            if let Some(e) =
+                                self.scan_expr_for_sym_elem(idx_e, sym_elems, bound, visited_ops)
+                            {
+                                return Some(e);
+                            }
+                        }
+                    }
+                    if let Some(e) = self.scan_expr_for_sym_elem(val, sym_elems, bound, visited_ops)
+                    {
+                        return Some(e);
+                    }
+                }
+                None
+            }
+        }
     }
 
     fn lower_liveness_property(
@@ -922,7 +1441,41 @@ impl<'a> Lowerer<'a> {
                     .collect();
                 Ok((ScalarType::UInt(w), choices))
             }
-            other => Err(format!("Unsupported Init value set: {:?}", other)),
+            other => {
+                if let Some(elems) = self.try_expand_static_set(other) {
+                    if !elems.is_empty() {
+                        if elems.iter().all(|e| e.parse::<u64>().is_ok()) {
+                            let w = self.opts.int_width;
+                            let choices: Vec<FlatExpr> = elems
+                                .iter()
+                                .map(|e| FlatExpr::BitVecConst {
+                                    value: e.parse::<u64>().unwrap(),
+                                    width: w,
+                                })
+                                .collect();
+                            return Ok((ScalarType::UInt(w), choices));
+                        }
+                        let w = self.enum_ty.bit_width();
+                        let mut choices = Vec::with_capacity(elems.len());
+                        let mut all_ok = true;
+                        for e in &elems {
+                            if let Some(idx) = self.enum_ty.enum_index(e) {
+                                choices.push(FlatExpr::BitVecConst {
+                                    value: idx,
+                                    width: w,
+                                });
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok {
+                            return Ok((self.enum_ty.clone(), choices));
+                        }
+                    }
+                }
+                Err(format!("Unsupported Init value set: {:?}", other))
+            }
         }
     }
 
@@ -5451,6 +6004,563 @@ fn implies_expr(a: FlatExpr, b: FlatExpr) -> FlatExpr {
             rhs: Box::new(b),
             width: 1,
         },
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_layout_sym_families(
+    layout: &VarLayout,
+    groups: &[SymmetryGroup],
+    non_sym_path: &mut Vec<String>,
+    group_axes: &mut Vec<usize>,
+    coords: &mut Vec<usize>,
+    out: &mut BTreeMap<(Vec<String>, Vec<usize>), BTreeMap<Vec<usize>, usize>>,
+) {
+    match layout {
+        VarLayout::Scalar(id) => {
+            if !group_axes.is_empty() {
+                out.entry((non_sym_path.clone(), group_axes.clone()))
+                    .or_default()
+                    .insert(coords.clone(), *id);
+            }
+        }
+        VarLayout::Record(fields) => {
+            for (fname, sub) in fields {
+                non_sym_path.push(format!(".{}", fname));
+                collect_layout_sym_families(sub, groups, non_sym_path, group_axes, coords, out);
+                non_sym_path.pop();
+            }
+        }
+        VarLayout::Seq { elems, .. } => {
+            for (idx, sub) in elems.iter().enumerate() {
+                non_sym_path.push(format!("#{}", idx));
+                collect_layout_sym_families(sub, groups, non_sym_path, group_axes, coords, out);
+                non_sym_path.pop();
+            }
+        }
+        VarLayout::Map { domain, slots } => {
+            // Check if this map's domain matches any symmetry group exactly (as a set).
+            let matched_group = groups.iter().position(|grp| {
+                grp.elements.len() == domain.len()
+                    && grp.elements.iter().all(|e| slots.contains_key(e))
+            });
+            if let Some(g_idx) = matched_group {
+                group_axes.push(g_idx);
+                for (e_idx, elem) in groups[g_idx].elements.iter().enumerate() {
+                    if let Some(sub) = slots.get(elem) {
+                        coords.push(e_idx);
+                        collect_layout_sym_families(
+                            sub,
+                            groups,
+                            non_sym_path,
+                            group_axes,
+                            coords,
+                            out,
+                        );
+                        coords.pop();
+                    }
+                }
+                group_axes.pop();
+            } else {
+                for (k, sub) in slots {
+                    non_sym_path.push(format!("[{}]", k));
+                    collect_layout_sym_families(sub, groups, non_sym_path, group_axes, coords, out);
+                    non_sym_path.pop();
+                }
+            }
+        }
+    }
+}
+
+/// Include elements of a finite ModelSet in `all_strings` when that set is used as a scalar
+/// value domain (e.g. `leader \in Procs`, `[Procs -> Procs \cup {"NONE"}]`, or `leader' = p`).
+fn collect_value_used_model_sets(
+    module: &ModuleAst,
+    finite_sets: &BTreeMap<String, Vec<String>>,
+    all_strings: &mut BTreeSet<String>,
+) {
+    let vars: BTreeSet<&str> = module.variables.iter().map(|s| s.as_str()).collect();
+    let defs: BTreeMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
+    let mut used_sets: BTreeSet<String> = BTreeSet::new();
+    let mut bound_domains: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_calls: BTreeSet<String> = BTreeSet::new();
+    for d in &module.defs {
+        scan_value_model_set_uses(
+            &d.body,
+            &vars,
+            &defs,
+            finite_sets,
+            &mut bound_domains,
+            &mut active_calls,
+            &mut used_sets,
+        );
+    }
+    for sname in used_sets {
+        if let Some(elems) = finite_sets.get(&sname) {
+            for e in elems {
+                if e.parse::<i64>().is_err() {
+                    all_strings.insert(e.clone());
+                }
+            }
+        }
+    }
+}
+
+fn collect_set_refs(
+    expr: &Expr,
+    finite_sets: &BTreeMap<String, Vec<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Ident(id) if finite_sets.contains_key(id) => {
+            out.insert(id.clone());
+        }
+        Expr::Binary {
+            op: BinOp::SetCup,
+            lhs,
+            rhs,
+        } => {
+            collect_set_refs(lhs, finite_sets, out);
+            collect_set_refs(rhs, finite_sets, out);
+        }
+        _ => {}
+    }
+}
+
+fn scan_value_model_set_uses(
+    expr: &Expr,
+    vars: &BTreeSet<&str>,
+    defs: &BTreeMap<&str, &OpDef>,
+    finite_sets: &BTreeMap<String, Vec<String>>,
+    bound_domains: &mut BTreeMap<String, String>,
+    active_calls: &mut BTreeSet<String>,
+    used_sets: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Binary {
+            op: BinOp::In,
+            lhs,
+            rhs,
+        } => {
+            if let Expr::Ident(v) = lhs.as_ref() {
+                if vars.contains(v.as_str()) {
+                    collect_set_refs(rhs, finite_sets, used_sets);
+                }
+            }
+            scan_value_model_set_uses(
+                lhs,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                rhs,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::Binary {
+            op: BinOp::Eq | BinOp::Neq,
+            lhs,
+            rhs,
+        } => {
+            if matches!(lhs.as_ref(), Expr::Prime(_))
+                || matches!(lhs.as_ref(), Expr::Ident(v) if vars.contains(v.as_str()))
+            {
+                if let Expr::Ident(id) = rhs.as_ref() {
+                    if let Some(sname) = bound_domains.get(id) {
+                        used_sets.insert(sname.clone());
+                    }
+                }
+            }
+            if matches!(rhs.as_ref(), Expr::Prime(_))
+                || matches!(rhs.as_ref(), Expr::Ident(v) if vars.contains(v.as_str()))
+            {
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    if let Some(sname) = bound_domains.get(id) {
+                        used_sets.insert(sname.clone());
+                    }
+                }
+            }
+            scan_value_model_set_uses(
+                lhs,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                rhs,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::FuncSet { domain, codomain } => {
+            collect_set_refs(codomain, finite_sets, used_sets);
+            scan_value_model_set_uses(
+                domain,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                codomain,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::FuncExcept { base, updates } => {
+            scan_value_model_set_uses(
+                base,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            for (steps, val) in updates {
+                if let Expr::Ident(id) = val {
+                    if let Some(sname) = bound_domains.get(id) {
+                        used_sets.insert(sname.clone());
+                    }
+                }
+                for st in steps {
+                    if let ExceptStep::Index(idx_e) = st {
+                        scan_value_model_set_uses(
+                            idx_e,
+                            vars,
+                            defs,
+                            finite_sets,
+                            bound_domains,
+                            active_calls,
+                            used_sets,
+                        );
+                    }
+                }
+                scan_value_model_set_uses(
+                    val,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+        }
+        Expr::Exists { var, domain, body }
+        | Expr::Forall { var, domain, body }
+        | Expr::FuncConstruct { var, domain, body }
+        | Expr::Choose { var, domain, body } => {
+            scan_value_model_set_uses(
+                domain,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            let prev = if let Expr::Ident(dom_id) = domain.as_ref() {
+                if finite_sets.contains_key(dom_id) {
+                    bound_domains.insert(var.clone(), dom_id.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            scan_value_model_set_uses(
+                body,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            if let Some(p) = prev {
+                bound_domains.insert(var.clone(), p);
+            } else if matches!(domain.as_ref(), Expr::Ident(dom_id) if finite_sets.contains_key(dom_id))
+            {
+                bound_domains.remove(var);
+            }
+        }
+        Expr::Call { name, args } => {
+            for a in args {
+                scan_value_model_set_uses(
+                    a,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+            if let Some(def) = defs.get(name.as_str()) {
+                if def.params.len() == args.len() && active_calls.insert(name.clone()) {
+                    let mut saved: Vec<(String, Option<String>)> = Vec::new();
+                    for (param, arg) in def.params.iter().zip(args.iter()) {
+                        if let Expr::Ident(arg_id) = arg {
+                            if let Some(sname) = bound_domains.get(arg_id).cloned() {
+                                let prev = bound_domains.insert(param.clone(), sname);
+                                saved.push((param.clone(), prev));
+                            }
+                        }
+                    }
+                    scan_value_model_set_uses(
+                        &def.body,
+                        vars,
+                        defs,
+                        finite_sets,
+                        bound_domains,
+                        active_calls,
+                        used_sets,
+                    );
+                    for (param, prev) in saved.into_iter().rev() {
+                        if let Some(p) = prev {
+                            bound_domains.insert(param, p);
+                        } else {
+                            bound_domains.remove(&param);
+                        }
+                    }
+                    active_calls.remove(name.as_str());
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Range { lo: lhs, hi: rhs }
+        | Expr::FuncApp {
+            func: lhs,
+            arg: rhs,
+        } => {
+            scan_value_model_set_uses(
+                lhs,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                rhs,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            scan_value_model_set_uses(
+                cond,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                then_br,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                else_br,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::Case { arms, other } => {
+            for (c, v) in arms {
+                scan_value_model_set_uses(
+                    c,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+                scan_value_model_set_uses(
+                    v,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+            if let Some(o) = other {
+                scan_value_model_set_uses(
+                    o,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+        }
+        Expr::Let {
+            defs: local_defs,
+            body,
+        } => {
+            for d in local_defs {
+                scan_value_model_set_uses(
+                    &d.body,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+            scan_value_model_set_uses(
+                body,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::Tuple(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
+            for x in xs {
+                scan_value_model_set_uses(
+                    x,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+        }
+        Expr::Record(fields) | Expr::RecordSet(fields) => {
+            for (_, v) in fields {
+                scan_value_model_set_uses(
+                    v,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+        }
+        Expr::SetFilter { domain, pred, .. } => {
+            scan_value_model_set_uses(
+                domain,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+            scan_value_model_set_uses(
+                pred,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::SetMap { body, binders } => {
+            for (_, dom) in binders {
+                scan_value_model_set_uses(
+                    dom,
+                    vars,
+                    defs,
+                    finite_sets,
+                    bound_domains,
+                    active_calls,
+                    used_sets,
+                );
+            }
+            scan_value_model_set_uses(
+                body,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::Subset(x)
+        | Expr::Domain(x)
+        | Expr::BigUnion(x)
+        | Expr::Enabled(x)
+        | Expr::AlwaysEventually(x)
+        | Expr::Eventually(x)
+        | Expr::AlwaysAction { body: x, .. }
+        | Expr::WeakFairness { action: x, .. }
+        | Expr::StrongFairness { action: x, .. }
+        | Expr::Unary { expr: x, .. }
+        | Expr::FieldAccess { base: x, .. } => {
+            scan_value_model_set_uses(
+                x,
+                vars,
+                defs,
+                finite_sets,
+                bound_domains,
+                active_calls,
+                used_sets,
+            );
+        }
+        Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Str(_)
+        | Expr::Ident(_)
+        | Expr::Prime(_)
+        | Expr::At => {}
     }
 }
 

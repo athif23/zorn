@@ -955,6 +955,7 @@ impl Parser {
         let mut properties = Vec::new();
         let mut constants = BTreeMap::new();
         let mut check_deadlock: Option<bool> = None;
+        let mut symmetry: Option<String> = None;
 
         while *self.peek_kind() != TokenKind::Eof {
             let tok = self.peek().clone();
@@ -1022,6 +1023,10 @@ impl Parser {
                         }
                     }
                 }
+                TokenKind::Ident(ref kw) if kw == "SYMMETRY" => {
+                    self.bump();
+                    symmetry = Some(self.expect_ident()?);
+                }
                 TokenKind::Ident(ref kw) if kw == "INIT" => {
                     self.bump();
                     init = self.expect_ident()?;
@@ -1043,6 +1048,7 @@ impl Parser {
                                 | "PROPERTIES"
                                 | "SPECIFICATION"
                                 | "CHECK_DEADLOCK"
+                                | "SYMMETRY"
                         ) {
                             break;
                         }
@@ -1062,6 +1068,7 @@ impl Parser {
                                 | "PROPERTIES"
                                 | "SPECIFICATION"
                                 | "CHECK_DEADLOCK"
+                                | "SYMMETRY"
                         ) {
                             break;
                         }
@@ -1089,6 +1096,7 @@ impl Parser {
             properties,
             constants,
             check_deadlock,
+            symmetry,
         })
     }
 }

@@ -51,6 +51,8 @@ pub enum BinOp {
     SetCap,
     SetCup,
     SubsetEq,
+    ColonGt,
+    AtAt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +76,7 @@ pub enum Expr {
     Prime(String),
     At,
     Tuple(Vec<Expr>),
+    Cartesian(Vec<Expr>),
     SetEnum(Vec<Expr>),
     SetFilter {
         var: String,

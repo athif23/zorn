@@ -216,7 +216,7 @@ fn expr_mentions_any(
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Str(_) | Expr::At => false,
         Expr::Ident(id) | Expr::Prime(id) => state_vars.contains(id) || dep_ops.contains(id),
-        Expr::Tuple(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
+        Expr::Tuple(xs) | Expr::Cartesian(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
             xs.iter().any(|x| expr_mentions_any(x, state_vars, dep_ops))
         }
         Expr::Subset(x)
@@ -321,6 +321,11 @@ pub fn prime_expr(
             }
         }
         Expr::Tuple(xs) => Expr::Tuple(
+            xs.iter()
+                .map(|x| prime_expr(x, state_vars, zero_arg_ops, bound))
+                .collect(),
+        ),
+        Expr::Cartesian(xs) => Expr::Cartesian(
             xs.iter()
                 .map(|x| prime_expr(x, state_vars, zero_arg_ops, bound))
                 .collect(),
@@ -596,6 +601,13 @@ fn instantiate_expr(
             expr.clone()
         }
         Expr::Tuple(xs) => Expr::Tuple(
+            xs.iter()
+                .map(|x| {
+                    instantiate_expr(x, subst, op_rename, outer_vars, outer_zero_arg_ops, bound)
+                })
+                .collect(),
+        ),
+        Expr::Cartesian(xs) => Expr::Cartesian(
             xs.iter()
                 .map(|x| {
                     instantiate_expr(x, subst, op_rename, outer_vars, outer_zero_arg_ops, bound)

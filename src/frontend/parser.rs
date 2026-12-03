@@ -291,15 +291,38 @@ impl Parser {
     fn parse_func_binders(&mut self) -> Result<Vec<(String, Expr)>, String> {
         let mut binders = Vec::new();
         loop {
-            let mut vars = vec![self.expect_ident()?];
-            while *self.peek_kind() == TokenKind::Comma {
+            if *self.peek_kind() == TokenKind::LAngle {
                 self.bump();
-                vars.push(self.expect_ident()?);
-            }
-            self.expect(TokenKind::InOp)?;
-            let domain = self.parse_expr(0)?;
-            for v in vars {
-                binders.push((v, domain.clone()));
+                let tvars = self.parse_ident_list()?;
+                self.expect(TokenKind::RAngle)?;
+                self.expect(TokenKind::InOp)?;
+                let domain = self.parse_expr(0)?;
+                if let Expr::Cartesian(parts) = domain {
+                    if parts.len() == tvars.len() {
+                        for (v, d) in tvars.into_iter().zip(parts) {
+                            binders.push((v, d));
+                        }
+                    } else {
+                        for v in tvars {
+                            binders.push((v, Expr::Cartesian(parts.clone())));
+                        }
+                    }
+                } else {
+                    for v in tvars {
+                        binders.push((v, domain.clone()));
+                    }
+                }
+            } else {
+                let mut vars = vec![self.expect_ident()?];
+                while *self.peek_kind() == TokenKind::Comma {
+                    self.bump();
+                    vars.push(self.expect_ident()?);
+                }
+                self.expect(TokenKind::InOp)?;
+                let domain = self.parse_expr(0)?;
+                for v in vars {
+                    binders.push((v, domain.clone()));
+                }
             }
             if *self.peek_kind() == TokenKind::Comma {
                 self.bump();
@@ -443,17 +466,62 @@ impl Parser {
             TokenKind::Exists | TokenKind::Forall => {
                 let is_exists = *self.peek_kind() == TokenKind::Exists;
                 self.bump();
-                let mut binders = Vec::new();
+                let mut binders: Vec<(String, Expr)> = Vec::new();
+                let mut tuple_lets: Vec<OpDef> = Vec::new();
+                let mut tup_counter = 0usize;
                 loop {
-                    let mut vars = vec![self.expect_ident()?];
-                    while *self.peek_kind() == TokenKind::Comma {
+                    if *self.peek_kind() == TokenKind::LAngle {
                         self.bump();
-                        vars.push(self.expect_ident()?);
-                    }
-                    self.expect(TokenKind::InOp)?;
-                    let domain = self.parse_expr(min_col)?;
-                    for v in vars {
-                        binders.push((v, domain.clone()));
+                        let tvars = self.parse_ident_list()?;
+                        self.expect(TokenKind::RAngle)?;
+                        self.expect(TokenKind::InOp)?;
+                        let domain = self.parse_expr(min_col)?;
+                        if let Expr::Cartesian(parts) = domain {
+                            if parts.len() == tvars.len() {
+                                for (v, d) in tvars.into_iter().zip(parts) {
+                                    binders.push((v, d));
+                                }
+                            } else {
+                                let tname = format!("__tup{}", tup_counter);
+                                tup_counter += 1;
+                                for (idx, v) in tvars.into_iter().enumerate() {
+                                    tuple_lets.push(OpDef {
+                                        name: v,
+                                        params: Vec::new(),
+                                        body: Expr::FuncApp {
+                                            func: Box::new(Expr::Ident(tname.clone())),
+                                            arg: Box::new(Expr::Int((idx + 1) as u64)),
+                                        },
+                                    });
+                                }
+                                binders.push((tname, Expr::Cartesian(parts)));
+                            }
+                        } else {
+                            let tname = format!("__tup{}", tup_counter);
+                            tup_counter += 1;
+                            for (idx, v) in tvars.into_iter().enumerate() {
+                                tuple_lets.push(OpDef {
+                                    name: v,
+                                    params: Vec::new(),
+                                    body: Expr::FuncApp {
+                                        func: Box::new(Expr::Ident(tname.clone())),
+                                        arg: Box::new(Expr::Int((idx + 1) as u64)),
+                                    },
+                                });
+                            }
+                            binders.push((tname, domain));
+                        }
+                    } else {
+                        let mut vars = vec![self.expect_ident()?];
+                        while *self.peek_kind() == TokenKind::Comma {
+                            self.bump();
+                            vars.push(self.expect_ident()?);
+                        }
+                        self.expect(TokenKind::InOp)?;
+                        let domain = self.parse_expr(min_col)?;
+                        for v in vars {
+                            binders.push((v, domain.clone()));
+                        }
                     }
                     if *self.peek_kind() == TokenKind::Comma {
                         self.bump();
@@ -463,6 +531,12 @@ impl Parser {
                 }
                 self.expect(TokenKind::Colon)?;
                 let mut body = self.parse_expr(min_col)?;
+                if !tuple_lets.is_empty() {
+                    body = Expr::Let {
+                        defs: tuple_lets,
+                        body: Box::new(body),
+                    };
+                }
                 for (var, domain) in binders.into_iter().rev() {
                     body = if is_exists {
                         Expr::Exists {
@@ -482,7 +556,27 @@ impl Parser {
             }
             TokenKind::Choose => {
                 self.bump();
-                let var = self.expect_ident()?;
+                let (var, tuple_lets) = if *self.peek_kind() == TokenKind::LAngle {
+                    self.bump();
+                    let tvars = self.parse_ident_list()?;
+                    self.expect(TokenKind::RAngle)?;
+                    let tname = "__choose_tup".to_string();
+                    let lets: Vec<OpDef> = tvars
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, v)| OpDef {
+                            name: v,
+                            params: Vec::new(),
+                            body: Expr::FuncApp {
+                                func: Box::new(Expr::Ident(tname.clone())),
+                                arg: Box::new(Expr::Int((idx + 1) as u64)),
+                            },
+                        })
+                        .collect();
+                    (tname, lets)
+                } else {
+                    (self.expect_ident()?, Vec::new())
+                };
                 let domain = if *self.peek_kind() == TokenKind::InOp {
                     self.bump();
                     self.parse_expr(min_col)?
@@ -490,7 +584,13 @@ impl Parser {
                     Expr::Ident("__UNBOUNDED__".to_string())
                 };
                 self.expect(TokenKind::Colon)?;
-                let body = self.parse_expr(min_col)?;
+                let mut body = self.parse_expr(min_col)?;
+                if !tuple_lets.is_empty() {
+                    body = Expr::Let {
+                        defs: tuple_lets,
+                        body: Box::new(body),
+                    };
+                }
                 Ok(Expr::Choose {
                     var,
                     domain: Box::new(domain),
@@ -660,18 +760,20 @@ impl Parser {
     }
 
     fn parse_set_op(&mut self, min_col: usize) -> Result<Expr, String> {
-        let mut lhs = self.parse_range(min_col)?;
+        let mut lhs = self.parse_cartesian(min_col)?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Backslash => Some(BinOp::SetMinus),
                 TokenKind::Cap => Some(BinOp::SetCap),
                 TokenKind::Cup => Some(BinOp::SetCup),
+                TokenKind::AtAt => Some(BinOp::AtAt),
+                TokenKind::ColonGt => Some(BinOp::ColonGt),
                 _ => None,
             };
             if let Some(op) = op {
                 if self.peek().col >= min_col {
                     self.bump();
-                    let rhs = self.parse_range(min_col)?;
+                    let rhs = self.parse_cartesian(min_col)?;
                     lhs = Expr::Binary {
                         op,
                         lhs: Box::new(lhs),
@@ -683,6 +785,19 @@ impl Parser {
             break;
         }
         Ok(lhs)
+    }
+
+    fn parse_cartesian(&mut self, min_col: usize) -> Result<Expr, String> {
+        let first = self.parse_range(min_col)?;
+        if *self.peek_kind() == TokenKind::Times && self.peek().col >= min_col {
+            let mut parts = vec![first];
+            while *self.peek_kind() == TokenKind::Times && self.peek().col >= min_col {
+                self.bump();
+                parts.push(self.parse_range(min_col)?);
+            }
+            return Ok(Expr::Cartesian(parts));
+        }
+        Ok(first)
     }
 
     fn parse_range(&mut self, min_col: usize) -> Result<Expr, String> {
@@ -985,26 +1100,9 @@ impl Parser {
                 }
                 let first_expr = self.parse_expr(0)?;
                 if *self.peek_kind() == TokenKind::Colon {
-                    // Set map comprehension: {expr : x \in S, y \in T}
+                    // Set map comprehension: {expr : x \in S, y \in T} or {expr : <<x, y>> \in A \X B}
                     self.bump();
-                    let mut binders = Vec::new();
-                    loop {
-                        let mut vars = vec![self.expect_ident()?];
-                        while *self.peek_kind() == TokenKind::Comma {
-                            self.bump();
-                            vars.push(self.expect_ident()?);
-                        }
-                        self.expect(TokenKind::InOp)?;
-                        let domain = self.parse_expr(0)?;
-                        for v in vars {
-                            binders.push((v, domain.clone()));
-                        }
-                        if *self.peek_kind() == TokenKind::Comma {
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
+                    let binders = self.parse_func_binders()?;
                     self.expect(TokenKind::RBrace)?;
                     return Ok(Expr::SetMap {
                         body: Box::new(first_expr),
@@ -1033,11 +1131,13 @@ impl Parser {
                 // 4) [base EXCEPT ![k] = v]     (function/record except)
                 // 5) [D -> C]                   (function set with arbitrary domain expr D)
                 self.bump();
-                // Check for function constructor: `[x \in S |-> body]` or `[x, y \in S |-> body]`
-                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                // Check for function constructor: `[x \in S |-> body]`, `[x, y \in S |-> body]`, or `[<<x, y>> \in A \X B |-> body]`
+                if (matches!(self.peek_kind(), TokenKind::Ident(_))
                     && (*self.peek_at(1) == TokenKind::InOp
                         || (*self.peek_at(1) == TokenKind::Comma
-                            && self.looks_like_func_construct_binders()))
+                            && self.looks_like_func_construct_binders())))
+                    || (*self.peek_kind() == TokenKind::LAngle
+                        && self.looks_like_tuple_func_construct())
                 {
                     let binders = self.parse_func_binders()?;
                     self.expect(TokenKind::MapsTo)?;
@@ -1564,6 +1664,21 @@ impl Parser {
                 TokenKind::Ident(_) => off += 1,
                 TokenKind::Comma => off += 1,
                 TokenKind::InOp => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn looks_like_tuple_func_construct(&self) -> bool {
+        if *self.peek_at(0) != TokenKind::LAngle {
+            return false;
+        }
+        let mut off = 1usize;
+        while off < 32 {
+            match self.peek_at(off) {
+                TokenKind::Ident(_) | TokenKind::Comma => off += 1,
+                TokenKind::RAngle => return *self.peek_at(off + 1) == TokenKind::InOp,
                 _ => return false,
             }
         }

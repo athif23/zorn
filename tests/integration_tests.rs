@@ -2448,3 +2448,74 @@ INVARIANT BuggyInv
         ),
     }
 }
+
+#[test]
+fn test_cartesian_products_tuple_binders_and_pair_bitset_typeok() {
+    // Tests: `Ballot \X Value`, `votes \in [Acceptor -> SUBSET (Ballot \X Value)]`,
+    // `\E <<b, v>> \in Ballot \X Value : ...`, and `<<b, v>> \in Ballot \X Value`.
+    let tla = r#"
+---- MODULE CartesianVoting ----
+EXTENDS Naturals
+CONSTANTS Acceptor, Value, MaxBal
+VARIABLES votes
+Ballot == 0..MaxBal
+Init == votes = [a \in Acceptor |-> {}]
+Vote ==
+    \E a \in Acceptor, <<b, v>> \in Ballot \X Value :
+        /\ <<b, v>> \in Ballot \X Value
+        /\ votes' = [votes EXCEPT ![a] = @ \cup {<<b, v>>}]
+Next == Vote
+TypeOK == votes \in [Acceptor -> SUBSET (Ballot \X Value)]
+NoVoteInBal1 == \A a \in Acceptor : \A v \in Value : ~(<<1, v>> \in votes[a])
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    Acceptor = {a1, a2}
+    Value = {v1, v2}
+    MaxBal = 1
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    // 2 acceptors * (2 ballots * 2 values = 4 bits per acceptor) = 8 bits => 2^8 = 256 states!
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        enable_por: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 256),
+        other => panic!(
+            "Expected CartesianVoting ExhaustiveSafe(256), got {:?}",
+            other
+        ),
+    }
+
+    // Negative: NoVoteInBal1 fails at depth 1
+    let cfg_bug = "\
+CONSTANTS
+    Acceptor = {a1, a2}
+    Value = {v1, v2}
+    MaxBal = 1
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+INVARIANT NoVoteInBal1
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("Expected NoVoteInBal1 failure, got {:?}", other),
+    }
+}

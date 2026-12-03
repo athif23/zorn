@@ -979,7 +979,7 @@ impl<'a> Lowerer<'a> {
                 }
                 None
             }
-            Expr::Tuple(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
+            Expr::Tuple(xs) | Expr::Cartesian(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
                 for x in xs {
                     if let Some(e) = self.scan_expr_for_sym_elem(x, sym_elems, bound, visited_ops) {
                         return Some(e);
@@ -4972,6 +4972,53 @@ impl<'a> Lowerer<'a> {
                     return self.lower_func_except_app(base, updates, arg, env, at_val, allow_next);
                 }
 
+                // TLC single-entry function `(k :> v)[arg]` and merge `(f @@ g)[arg]`
+                if let Expr::Binary { op, lhs, rhs } = func.as_ref() {
+                    match op {
+                        BinOp::ColonGt => {
+                            return self.lower_value_expr(rhs, env, at_val, allow_next);
+                        }
+                        BinOp::AtAt => {
+                            if let Expr::Binary {
+                                op: BinOp::ColonGt,
+                                lhs: k_expr,
+                                rhs: v_expr,
+                            } = lhs.as_ref()
+                            {
+                                let cond = self.lower_value_expr(
+                                    &Expr::Binary {
+                                        op: BinOp::Eq,
+                                        lhs: Box::new((**arg).clone()),
+                                        rhs: k_expr.clone(),
+                                    },
+                                    env,
+                                    at_val,
+                                    allow_next,
+                                )?;
+                                let then_v =
+                                    self.lower_value_expr(v_expr, env, at_val, allow_next)?;
+                                let else_v = self.lower_value_expr(
+                                    &Expr::FuncApp {
+                                        func: rhs.clone(),
+                                        arg: arg.clone(),
+                                    },
+                                    env,
+                                    at_val,
+                                    allow_next,
+                                )?;
+                                let w = then_v.width(&self.vars, &self.inputs);
+                                return Ok(FlatExpr::Ite {
+                                    cond: Box::new(cond),
+                                    then_br: Box::new(then_v),
+                                    else_br: Box::new(else_v),
+                                    width: w,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 // Constant function operator (e.g. `Owner[w]` where `Owner == [w \in Workspaces |-> ...]`)
                 if let Expr::Ident(fname) = func.as_ref() {
                     if !self.layouts.contains_key(fname) {
@@ -6824,9 +6871,98 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        // `<<a, b>> \in A \X B` -> `(a \in A) /\ (b \in B)`
+        if let Expr::Cartesian(parts) = resolved_rhs {
+            if let Expr::Tuple(elems) = lhs {
+                if elems.len() == parts.len() {
+                    let mut acc = FlatExpr::BoolConst(true);
+                    for (e, p) in elems.iter().zip(parts.iter()) {
+                        let m = self.lower_membership(e, p, env, at_val, allow_next)?;
+                        acc = and_expr(acc, m);
+                    }
+                    return Ok(acc);
+                }
+            }
+        }
+
         // `x \in SUBSET S`, `x \in (SUBSET S \ {{}})`, `x \in lo..hi`
         match resolved_rhs {
             Expr::Subset(inner) => {
+                let resolved_inner = match inner.as_ref() {
+                    Expr::Ident(n) => self
+                        .defs
+                        .get(n)
+                        .filter(|d| d.params.is_empty())
+                        .map(|d| &d.body)
+                        .unwrap_or(inner.as_ref()),
+                    other => other,
+                };
+                if let Expr::Cartesian(parts) = resolved_inner {
+                    if parts.len() == 2 {
+                        if let Some(ScalarType::PairBitSet {
+                            int_width,
+                            universe,
+                        }) = self.infer_set_expr_type(lhs, env)
+                        {
+                            let l = self.lower_value_expr_with_hint(
+                                lhs,
+                                env,
+                                at_val,
+                                allow_next,
+                                Some(&ScalarType::PairBitSet {
+                                    int_width,
+                                    universe: universe.clone(),
+                                }),
+                            )?;
+                            let w = l.width(&self.vars, &self.inputs);
+                            let valid_a: Vec<u32> = self
+                                .try_expand_static_set_with_env(&parts[0], env)
+                                .map(|vs| {
+                                    vs.into_iter()
+                                        .filter_map(|s| s.parse::<u32>().ok())
+                                        .filter(|&v| v < int_width)
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| (0..int_width).collect());
+                            let valid_b: Vec<usize> = self
+                                .try_expand_static_set_with_env(&parts[1], env)
+                                .map(|vs| {
+                                    vs.into_iter()
+                                        .filter_map(|s| universe.iter().position(|u| u == &s))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| (0..universe.len()).collect());
+                            let mut valid_mask = 0u64;
+                            for &ei in &valid_b {
+                                for &bv in &valid_a {
+                                    let bit = (ei as u32) * int_width + bv;
+                                    if bit < 64 {
+                                        valid_mask |= 1u64 << bit;
+                                    }
+                                }
+                            }
+                            let full = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                            let invalid_mask = full & !valid_mask;
+                            if invalid_mask == 0 {
+                                return Ok(FlatExpr::BoolConst(true));
+                            }
+                            return Ok(FlatExpr::Binary {
+                                op: FlatBinOp::Eq,
+                                lhs: Box::new(FlatExpr::Binary {
+                                    op: FlatBinOp::BitAnd,
+                                    lhs: Box::new(l),
+                                    rhs: Box::new(FlatExpr::BitVecConst {
+                                        value: invalid_mask,
+                                        width: w,
+                                    }),
+                                    width: w,
+                                }),
+                                rhs: Box::new(FlatExpr::BitVecConst { value: 0, width: w }),
+                                width: 1,
+                            });
+                        }
+                    }
+                }
                 let hint = self
                     .infer_set_expr_type(lhs, env)
                     .or_else(|| self.infer_set_expr_type(inner, env));
@@ -7430,7 +7566,29 @@ fn scan_set_usage(
                         cod = codomain.as_ref();
                     }
                     if let Expr::Subset(inner) = cod {
-                        if let Some(elems) = resolve_finite_set_in_expr(inner, finite_sets) {
+                        if let Expr::Cartesian(parts) = inner.as_ref() {
+                            if parts.len() == 2 {
+                                if let Some(b_elems) =
+                                    resolve_finite_set_in_expr(&parts[1], finite_sets)
+                                {
+                                    let a_elems =
+                                        resolve_finite_set_in_expr(&parts[0], finite_sets);
+                                    let max_int = a_elems
+                                        .as_ref()
+                                        .and_then(|vs| {
+                                            vs.iter().filter_map(|s| s.parse::<u32>().ok()).max()
+                                        })
+                                        .map(|m| (m + 1).clamp(1, 16))
+                                        .unwrap_or(16);
+                                    let max_w = (64 / (b_elems.len() as u32).max(1)).max(1);
+                                    let iw = max_int.min(max_w);
+                                    out.entry(target).or_insert_with(|| ScalarType::PairBitSet {
+                                        int_width: iw,
+                                        universe: b_elems,
+                                    });
+                                }
+                            }
+                        } else if let Some(elems) = resolve_finite_set_in_expr(inner, finite_sets) {
                             out.entry(target)
                                 .or_insert_with(|| ScalarType::BitSet(elems));
                         }
@@ -8034,7 +8192,7 @@ fn collect_all_strings(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Str(s) => {
             out.insert(s.clone());
         }
-        Expr::Tuple(v) | Expr::SetEnum(v) | Expr::Unchanged(v) => {
+        Expr::Tuple(v) | Expr::Cartesian(v) | Expr::SetEnum(v) | Expr::Unchanged(v) => {
             for e in v {
                 collect_all_strings(e, out);
             }
@@ -8700,7 +8858,7 @@ fn scan_value_model_set_uses(
                 used_sets,
             );
         }
-        Expr::Tuple(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
+        Expr::Tuple(xs) | Expr::Cartesian(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) => {
             for x in xs {
                 scan_value_model_set_uses(
                     x,
@@ -8874,7 +9032,11 @@ fn collect_subset_rhs_for_var<'a>(expr: &'a Expr, var_name: &str, out: &mut Vec<
         | Expr::WeakFairness { action: x, .. }
         | Expr::StrongFairness { action: x, .. }
         | Expr::FieldAccess { base: x, .. } => collect_subset_rhs_for_var(x, var_name, out),
-        Expr::Tuple(xs) | Expr::SetEnum(xs) | Expr::Unchanged(xs) | Expr::Call { args: xs, .. } => {
+        Expr::Tuple(xs)
+        | Expr::Cartesian(xs)
+        | Expr::SetEnum(xs)
+        | Expr::Unchanged(xs)
+        | Expr::Call { args: xs, .. } => {
             for x in xs {
                 collect_subset_rhs_for_var(x, var_name, out);
             }

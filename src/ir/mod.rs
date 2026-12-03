@@ -101,7 +101,8 @@ pub enum FlatBinOp {
     Sub,
     Mul,
     Udiv,
-    Urem,
+    /// TLA+ Euclidean modulo `a % b` (signed dividend of given bit-width, positive divisor; maps to BTOR2 `smod`).
+    Smod(u32),
     Shl,
 }
 

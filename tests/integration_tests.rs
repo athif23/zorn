@@ -1724,3 +1724,170 @@ Inv == A!Within(Limit)
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_euclidean_modulo_ring_indexing_and_runtime() {
+    // Positive: compile-time `(self - 1) % N` at `self = 0` and runtime `(pos - 1) % N` at `pos = 0`
+    // both follow TLA+ Euclidean modulo (`(-1) % 5 = 4`, never unsigned wraparound `0`).
+    let tla = r#"
+---- MODULE RingMod ----
+EXTENDS Integers
+CONSTANT N
+VARIABLES x, y, pos
+Init ==
+    /\ x = [i \in 0..(N-1) |-> IF i = N - 1 THEN 1 ELSE 0]
+    /\ y = [i \in 0..(N-1) |-> 0]
+    /\ pos = 0
+Step ==
+    /\ pos' = (pos - 1) % N
+    /\ y' = [y EXCEPT ![0] = x[(0 - 1) % N]]
+    /\ UNCHANGED x
+Next == Step
+Inv ==
+    /\ pos \in 0..(N-1)
+    /\ (pos = N - 1 => y[0] = 1)
+====
+"#;
+    let cfg = "CONSTANT N = 5\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let flat = compile_inline(tla, cfg, 8);
+    let btor = emit_btor2(&flat);
+    validate_btor2_structure(&btor.text);
+    assert!(btor.text.contains(" smod "));
+
+    match NativeEngine::new(&flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        // State 0: pos=0, y[0]=0; then pos cycles 4->3->2->1->0 with y[0]=1 => 6 distinct states.
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 6),
+        other => panic!("Expected RingMod ExhaustiveSafe(6), got {:?}", other),
+    }
+
+    // Negative: assert `(pos - 1) % 5 # 4` at Init (`pos = 0`) fails immediately.
+    let neg_tla = r#"
+---- MODULE RingModNeg ----
+EXTENDS Integers
+VARIABLES pos
+Init == pos = 0
+Next == pos' = (pos - 1) % 5
+WrongInv == (pos - 1) % 5 # 4
+====
+"#;
+    let neg_cfg = "INIT Init\nNEXT Next\nINVARIANT WrongInv\nCHECK_DEADLOCK FALSE\n";
+    let neg_flat = compile_inline(neg_tla, neg_cfg, 8);
+    match NativeEngine::new(&neg_flat).check(&NativeOptions {
+        workers: 1,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 1);
+        }
+        other => panic!(
+            "Expected RingModNeg to fail WrongInv at Init, got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_bitset_universe_inferred_from_type_invariant_multi_set() {
+    // Positive: `Clients` (3 elems) is declared before `Resources` (2 elems), and Init assigns `{}`.
+    // Zorn must infer `BitSet(Resources)` (2 bits per slot = 12 total bits), NOT `default_universe` `Clients` (18 bits).
+    let tla = r#"
+---- MODULE MultiSetBitSet ----
+CONSTANTS Clients, Resources
+VARIABLES unsat, alloc
+vars == <<unsat, alloc>>
+TypeInvariant ==
+    /\ unsat \in [Clients -> SUBSET Resources]
+    /\ alloc \in [Clients -> SUBSET Resources]
+available == Resources \ (UNION {alloc[c] : c \in Clients})
+Init ==
+    /\ unsat = [c \in Clients |-> {}]
+    /\ alloc = [c \in Clients |-> {}]
+Request(c, S) ==
+    /\ unsat[c] = {} /\ alloc[c] = {}
+    /\ S # {} /\ unsat' = [unsat EXCEPT ![c] = S]
+    /\ UNCHANGED alloc
+Allocate(c, S) ==
+    /\ S # {} /\ S \subseteq available \cap unsat[c]
+    /\ alloc' = [alloc EXCEPT ![c] = @ \cup S]
+    /\ unsat' = [unsat EXCEPT ![c] = @ \ S]
+Return(c, S) ==
+    /\ S # {} /\ S \subseteq alloc[c]
+    /\ alloc' = [alloc EXCEPT ![c] = @ \ S]
+    /\ UNCHANGED unsat
+Next ==
+    \E c \in Clients, S \in SUBSET Resources :
+        Request(c, S) \/ Allocate(c, S) \/ Return(c, S)
+Spec ==
+    /\ Init /\ [][Next]_vars
+    /\ \A c \in Clients : WF_vars(Return(c, alloc[c]))
+    /\ \A c \in Clients : SF_vars(\E S \in SUBSET Resources : Allocate(c, S))
+SpecUnfair ==
+    /\ Init /\ [][Next]_vars
+    /\ \A c \in Clients : WF_vars(Return(c, alloc[c]))
+ResourceMutex ==
+    \A c1, c2 \in Clients : c1 # c2 => alloc[c1] \cap alloc[c2] = {}
+ClientsWillObtain ==
+    \A c \in Clients, r \in Resources : r \in unsat[c] ~> r \in alloc[c]
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    Clients = {c1, c2, c3}
+    Resources = {r1, r2}
+SPECIFICATION Spec
+INVARIANTS TypeInvariant ResourceMutex
+PROPERTY ClientsWillObtain
+";
+    let flat = compile_inline(tla, cfg_safe, 8);
+    assert_eq!(flat.total_state_bits(), 12);
+    assert_eq!(flat.liveness_properties.len(), 1);
+    assert!(flat.skipped_properties.is_empty());
+
+    match NativeEngine::new(&flat).check(&NativeOptions {
+        workers: 2,
+        check_liveness: true,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 400),
+        other => panic!(
+            "Expected MultiSetBitSet ExhaustiveSafe(400), got {:?}",
+            other
+        ),
+    }
+
+    // Negative: without SF on Allocate, `ClientsWillObtain` fails with a real liveness violation.
+    let cfg_unfair = "\
+CONSTANTS
+    Clients = {c1, c2, c3}
+    Resources = {r1, r2}
+SPECIFICATION SpecUnfair
+INVARIANTS TypeInvariant ResourceMutex
+PROPERTY ClientsWillObtain
+";
+    let flat_unfair = compile_inline(tla, cfg_unfair, 8);
+    match NativeEngine::new(&flat_unfair).check(&NativeOptions {
+        workers: 2,
+        check_liveness: true,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property, ..
+        } => {
+            assert!(violated_property.contains("ClientsWillObtain"));
+        }
+        other => panic!(
+            "Expected MultiSetBitSet SpecUnfair to fail ClientsWillObtain, got {:?}",
+            other
+        ),
+    }
+}

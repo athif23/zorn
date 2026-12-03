@@ -4246,7 +4246,43 @@ impl<'a> Lowerer<'a> {
             Expr::Unary {
                 op: UnOp::Neg,
                 expr: inner,
-            } => eval_const_u64(inner, &self.config.constants).map(|v| format!("-{}", v)),
+            } => self
+                .try_resolve_static_elem(inner, env)
+                .and_then(|s| s.parse::<i128>().ok())
+                .map(|v| (-v).to_string()),
+            Expr::Binary {
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
+                lhs,
+                rhs,
+            } => {
+                let a = self
+                    .try_resolve_static_elem(lhs, env)?
+                    .parse::<i128>()
+                    .ok()?;
+                let b = self
+                    .try_resolve_static_elem(rhs, env)?
+                    .parse::<i128>()
+                    .ok()?;
+                let res = match op {
+                    BinOp::Add => a.checked_add(b)?,
+                    BinOp::Sub => a.checked_sub(b)?,
+                    BinOp::Mul => a.checked_mul(b)?,
+                    BinOp::Div => {
+                        if b == 0 {
+                            return None;
+                        }
+                        a.div_euclid(b)
+                    }
+                    BinOp::Mod => {
+                        if b <= 0 {
+                            return None;
+                        }
+                        a.rem_euclid(b)
+                    }
+                    _ => return None,
+                };
+                Some(res.to_string())
+            }
             Expr::Str(s) => Some(s.clone()),
             Expr::FieldAccess { base, field } => {
                 if let Expr::Ident(id) = base.as_ref() {
@@ -5489,16 +5525,28 @@ impl<'a> Lowerer<'a> {
                             })
                         }
                         BinOp::Div => {
+                            let val = if *b == 0 {
+                                0
+                            } else {
+                                let ai = sign_extend_i128(*a, *aw);
+                                (ai.div_euclid(*b as i128) as u64) & mask
+                            };
                             return Ok(FlatExpr::BitVecConst {
-                                value: if *b == 0 { 0 } else { (a / b) & mask },
+                                value: val,
                                 width: *aw,
-                            })
+                            });
                         }
                         BinOp::Mod => {
+                            let val = if *b == 0 {
+                                0
+                            } else {
+                                let ai = sign_extend_i128(*a, *aw);
+                                (ai.rem_euclid(*b as i128) as u64) & mask
+                            };
                             return Ok(FlatExpr::BitVecConst {
-                                value: if *b == 0 { 0 } else { (a % b) & mask },
+                                value: val,
                                 width: *aw,
-                            })
+                            });
                         }
                         _ => {}
                     }
@@ -5564,7 +5612,10 @@ impl<'a> Lowerer<'a> {
                     BinOp::Sub => (FlatBinOp::Sub, l_expr.width(&self.vars, &self.inputs)),
                     BinOp::Mul => (FlatBinOp::Mul, l_expr.width(&self.vars, &self.inputs)),
                     BinOp::Div => (FlatBinOp::Udiv, l_expr.width(&self.vars, &self.inputs)),
-                    BinOp::Mod => (FlatBinOp::Urem, l_expr.width(&self.vars, &self.inputs)),
+                    BinOp::Mod => {
+                        let w = l_expr.width(&self.vars, &self.inputs);
+                        (FlatBinOp::Smod(w), w)
+                    }
                     _ => return Err(format!("Unsupported binary op {:?}", op)),
                 };
                 Ok(FlatExpr::Binary {
@@ -7088,7 +7139,7 @@ fn scan_set_usage(
     match expr {
         // `<<int, elem>> \in var` -> PairBitSet { int_width: 16, universe }
         Expr::Binary {
-            op: BinOp::In | BinOp::NotIn,
+            op: op @ (BinOp::In | BinOp::NotIn),
             lhs,
             rhs,
         } => {
@@ -7108,6 +7159,29 @@ fn scan_set_usage(
                             universe: univ,
                         },
                     );
+                }
+            }
+            // `var \in SUBSET FiniteSet` or `var \in [D -> SUBSET FiniteSet]` (e.g. TypeInvariant)
+            if *op == BinOp::In {
+                if let Some(target) = extract_set_var_name(lhs) {
+                    let mut cod = rhs.as_ref();
+                    while let Expr::FuncSet { codomain, .. } = cod {
+                        cod = codomain.as_ref();
+                    }
+                    if let Expr::Subset(inner) = cod {
+                        if let Some(elems) = resolve_finite_set_in_expr(inner, finite_sets) {
+                            out.entry(target)
+                                .or_insert_with(|| ScalarType::BitSet(elems));
+                        }
+                    }
+                }
+            }
+            // `elem_var \in var` or `elem_var \in var[c]` where `elem_var` is bound to a finite set
+            if let (Expr::Ident(elem_var), Some(target)) = (lhs.as_ref(), extract_set_var_name(rhs))
+            {
+                if let Some(elems) = bound_domains.get(elem_var) {
+                    out.entry(target)
+                        .or_insert_with(|| ScalarType::BitSet(elems.clone()));
                 }
             }
             scan_set_usage(
@@ -7527,27 +7601,65 @@ fn short_expr_name(expr: &Expr) -> String {
     }
 }
 
-fn eval_const_u64(expr: &Expr, constants: &BTreeMap<String, ConstValue>) -> Option<u64> {
+fn sign_extend_i128(val: u64, width: u32) -> i128 {
+    if width == 0 {
+        return 0;
+    }
+    if width >= 64 {
+        return val as i64 as i128;
+    }
+    let mask = (1u64 << width) - 1;
+    let v = val & mask;
+    let sign_bit = 1u64 << (width - 1);
+    if (v & sign_bit) != 0 {
+        (v as i128) - (1i128 << width)
+    } else {
+        v as i128
+    }
+}
+
+fn eval_const_i128(expr: &Expr, constants: &BTreeMap<String, ConstValue>) -> Option<i128> {
     match expr {
-        Expr::Int(v) => Some(*v),
+        Expr::Int(v) => Some(*v as i128),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => eval_const_i128(inner, constants).and_then(|v| v.checked_neg()),
         Expr::Ident(c) => match constants.get(c) {
-            Some(ConstValue::Int(v)) => Some(*v),
+            Some(ConstValue::Int(v)) => Some(*v as i128),
             _ => None,
         },
         Expr::Binary { op, lhs, rhs } => {
-            let a = eval_const_u64(lhs, constants)?;
-            let b = eval_const_u64(rhs, constants)?;
+            let a = eval_const_i128(lhs, constants)?;
+            let b = eval_const_i128(rhs, constants)?;
             match op {
                 BinOp::Add => a.checked_add(b),
                 BinOp::Sub => a.checked_sub(b),
                 BinOp::Mul => a.checked_mul(b),
-                BinOp::Div => a.checked_div(b),
-                BinOp::Mod => a.checked_rem(b),
+                BinOp::Div => {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(a.div_euclid(b))
+                    }
+                }
+                BinOp::Mod => {
+                    if b <= 0 {
+                        None
+                    } else {
+                        Some(a.rem_euclid(b))
+                    }
+                }
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+fn eval_const_u64(expr: &Expr, constants: &BTreeMap<String, ConstValue>) -> Option<u64> {
+    let v = eval_const_i128(expr, constants)?;
+    u64::try_from(v).ok()
 }
 
 fn substitute_next_vars(expr: &FlatExpr, updates: &BTreeMap<usize, FlatExpr>) -> FlatExpr {

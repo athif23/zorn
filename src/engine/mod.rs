@@ -119,7 +119,7 @@ enum Inst {
     Sub(u64),
     Mul(u64),
     Udiv(u64),
-    Urem(u64),
+    Smod(u8, u64),
     Shl(u64),
 }
 
@@ -1476,9 +1476,9 @@ impl<'a> NativeEngine<'a> {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].checked_div(stack[sp]).unwrap_or(0) & mask;
                 }
-                Inst::Urem(mask) => {
+                Inst::Smod(w, mask) => {
                     sp -= 1;
-                    stack[sp - 1] = stack[sp - 1].checked_rem(stack[sp]).unwrap_or(0) & mask;
+                    stack[sp - 1] = euclid_mod_bits(stack[sp - 1], stack[sp], w, mask);
                 }
                 Inst::Shl(mask) => {
                     sp -= 1;
@@ -4176,6 +4176,16 @@ fn compile_fast_update(expr: &FlatExpr, code: &mut Vec<Inst>) -> FastUpdate {
 }
 
 #[inline(always)]
+fn euclid_mod_bits(a: u64, b: u64, w: u8, mask: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    let ai = sign_extend(a, w) as i128;
+    let bi = b as i128;
+    (ai.rem_euclid(bi) as u64) & mask
+}
+
+#[inline(always)]
 fn sign_extend(v: u64, w: u8) -> i64 {
     if w == 0 || w >= 64 {
         v as i64
@@ -4272,7 +4282,7 @@ fn compile_expr_rel(expr: &FlatExpr, code: &mut Vec<Inst>, base: usize) {
                     FlatBinOp::Sub => Inst::Sub(mask),
                     FlatBinOp::Mul => Inst::Mul(mask),
                     FlatBinOp::Udiv => Inst::Udiv(mask),
-                    FlatBinOp::Urem => Inst::Urem(mask),
+                    FlatBinOp::Smod(w) => Inst::Smod((*w).min(64) as u8, mask),
                     FlatBinOp::Shl => Inst::Shl(mask),
                     FlatBinOp::And | FlatBinOp::Or | FlatBinOp::Implies => unreachable!(),
                 };
@@ -4432,9 +4442,9 @@ fn eval_temp_prog(
                 sp -= 1;
                 stack[sp - 1] = stack[sp - 1].checked_div(stack[sp]).unwrap_or(0) & m;
             }
-            Inst::Urem(m) => {
+            Inst::Smod(w, m) => {
                 sp -= 1;
-                stack[sp - 1] = stack[sp - 1].checked_rem(stack[sp]).unwrap_or(0) & m;
+                stack[sp - 1] = euclid_mod_bits(stack[sp - 1], stack[sp], w, m);
             }
             Inst::Shl(m) => {
                 sp -= 1;

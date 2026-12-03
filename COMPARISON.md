@@ -9,9 +9,9 @@ Standard TLA+ is defined over untyped Zermelo-Fraenkel (ZF) set theory. General-
 Zorn takes a different path:
 
 1. **Zero custom syntax:** Every `.tla` and `.cfg` file accepted by Zorn remains 100% standard TLA+ that you can cross-check in TLC at any time.
-2. **Compile-time static shaping (`src/ir/lower.rs`):** Instead of adding type annotations, Zorn infers fixed-width bit layouts (`Bool`, tightly packed `UInt`/`SInt`, multi-sentinel `OptInt`, interned `Enum`, `BitSet`/`IntBitSet`/`PairBitSet`, tagged-union record sets, finite maps, and bounded sequences) directly from `Init`, `CONSTANTS`, `TypeOK`, and AST usage.
-3. **One IR, two verification engines:** The compiled `FlatSystem` runs both on Zorn's bit-packed parallel CPU bytecode VM (with millisecond compile times) and emits standard **BTOR2** for hardware IC3/PDR solvers (`pono`, `btormc`, `rIC3`).
-4. **Fail closed, never silently approximate:** If a spec uses dynamically-typed ZF constructs that cannot be lowered soundly into fixed-width bitvectors (such as heterogeneous sets, unbounded sequences, or recursive functions), Zorn rejects the spec with a clear compile error rather than risking wrong state counts or missed bugs.
+2. **Automatic fixed-size state packing (`src/ir/lower.rs`):** Instead of asking for type annotations, Zorn infers fixed-width bit layouts (booleans, tightly packed integers, enums, bitmask sets, records, finite maps, and bounded sequences) directly from `Init`, `CONSTANTS`, `TypeOK`, and AST usage, packing each state into one or a few 64-bit integers.
+3. **One compiled model, two verification engines:** The same compiled transition system runs directly on Zorn's parallel CPU engine (in 2 to 10 ms compile time, with zero external build tools) and can also export standard **BTOR2** files so hardware model checkers (`pono`, `btormc`, `rIC3`) can prove safety mathematically over $2^{64}+$ states.
+4. **Fail closed, never silently approximate:** If a spec uses dynamically-typed ZF constructs that cannot be represented soundly as fixed-width bitfields (such as heterogeneous sets, unbounded sequences, or recursive functions), Zorn rejects the spec with a clear compile error rather than risking wrong state counts or missed bugs.
 
 ## Quick Feature Matrix
 

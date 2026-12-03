@@ -2519,3 +2519,83 @@ INVARIANT NoVoteInBal1
         other => panic!("Expected NoVoteInBal1 failure, got {:?}", other),
     }
 }
+
+#[test]
+fn test_init_helpers_recordset_case_setfilter_and_primed_range() {
+    let tla = r#"
+---- MODULE Step4InitFeatures ----
+EXTENDS Naturals
+CONSTANTS H, I
+VARIABLES pc, rec, x, y, s
+
+HelperInit ==
+    /\ pc = [p \in {"p1", "p2"} |-> CASE p = "p1" -> "A" [] OTHER -> "B"]
+    /\ s \in SUBSET (H \cup I)
+
+Init ==
+    /\ HelperInit
+    /\ rec \in [a: {0, 1}, b: BOOLEAN]
+    /\ x \in {n \in 1..4 : n % 2 = 0}
+    /\ y = x
+
+Next ==
+    /\ x' \in 1..3
+    /\ UNCHANGED <<pc, rec, y, s>>
+
+SafeInv ==
+    /\ pc["p1"] = "A"
+    /\ pc["p2"] = "B"
+    /\ x \in 1..4
+    /\ (y = 2 \/ y = 4)
+    /\ s \in SUBSET (H \cup I)
+
+NoX1 == x # 1
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    H = {h1}
+    I = {i1}
+INIT Init
+NEXT Next
+INVARIANT SafeInv
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    // 4 (s) * 4 (rec) * (3 pairs with y=2 + 4 pairs with y=4 = 7) = 112 states
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        enable_por: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 112),
+        other => panic!(
+            "Expected Step4InitFeatures ExhaustiveSafe(112), got {:?}",
+            other
+        ),
+    }
+
+    let cfg_bug = "\
+CONSTANTS
+    H = {h1}
+    I = {i1}
+INIT Init
+NEXT Next
+INVARIANT SafeInv
+INVARIANT NoX1
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("Expected NoX1 failure, got {:?}", other),
+    }
+}

@@ -1278,6 +1278,27 @@ impl<'a> Lowerer<'a> {
 
     fn process_init_conjunct(&mut self, expr: &Expr) -> Result<(), String> {
         if let Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } = expr
+        {
+            self.process_init_conjunct(lhs)?;
+            return self.process_init_conjunct(rhs);
+        }
+        if let Expr::Ident(op_name) = expr {
+            if let Some(def) = self.defs.get(op_name).copied() {
+                if def.params.is_empty() {
+                    let mut parts = Vec::new();
+                    flatten_conjuncts(&def.body, &mut parts);
+                    for p in &parts {
+                        self.process_init_conjunct(p)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if let Expr::Binary {
             op: BinOp::In,
             lhs,
             rhs,
@@ -1337,6 +1358,28 @@ impl<'a> Lowerer<'a> {
         };
 
         match resolved {
+            Expr::Case { arms, other } => {
+                for (cond, val) in arms {
+                    if let Ok(FlatExpr::BoolConst(true)) =
+                        self.lower_value_expr(cond, env, None, false)
+                    {
+                        return self.allocate_layout(
+                            var_key,
+                            display_prefix,
+                            btor_prefix,
+                            val,
+                            env,
+                        );
+                    }
+                }
+                if let Some(oth) = other {
+                    return self.allocate_layout(var_key, display_prefix, btor_prefix, oth, env);
+                }
+                Err(format!(
+                    "No matching CASE arm in Init for '{}'",
+                    display_prefix
+                ))
+            }
             Expr::If {
                 cond,
                 then_br,
@@ -1583,6 +1626,18 @@ impl<'a> Lowerer<'a> {
     }
 
     fn process_init_membership(&mut self, var_name: String, rhs: &Expr) -> Result<(), String> {
+        let layout = self.allocate_init_membership_layout(&var_name, &var_name, &var_name, rhs)?;
+        self.layouts.insert(var_name, layout);
+        Ok(())
+    }
+
+    fn allocate_init_membership_layout(
+        &mut self,
+        var_key: &str,
+        display_prefix: &str,
+        btor_prefix: &str,
+        rhs: &Expr,
+    ) -> Result<VarLayout, String> {
         let resolved = match rhs {
             Expr::Ident(name) if name != "BOOLEAN" => self
                 .defs
@@ -1597,57 +1652,91 @@ impl<'a> Lowerer<'a> {
                 let id = self.vars.len();
                 self.vars.push(FlatVar {
                     id,
-                    display_name: var_name.clone(),
-                    btor_symbol: var_name.clone(),
+                    display_name: display_prefix.to_string(),
+                    btor_symbol: btor_prefix.to_string(),
                     ty: ScalarType::Bool,
                     init: FlatExpr::BoolConst(false),
                     init_choices: vec![FlatExpr::BoolConst(false), FlatExpr::BoolConst(true)],
                 });
-                self.layouts.insert(var_name, VarLayout::Scalar(id));
-                Ok(())
+                Ok(VarLayout::Scalar(id))
+            }
+            Expr::RecordSet(fields) => {
+                let mut map = BTreeMap::new();
+                for (fname, fset) in fields {
+                    let disp = format!("{}.{}", display_prefix, fname);
+                    let btor = format!("{}__{}", btor_prefix, sanitize_btor(fname));
+                    let sub = self.allocate_init_membership_layout(fname, &disp, &btor, fset)?;
+                    map.insert(fname.clone(), sub);
+                }
+                Ok(VarLayout::Record(map))
             }
             Expr::FuncSet { domain, codomain } => {
-                let domain_name = match domain.as_ref() {
-                    Expr::Ident(c) => c.clone(),
-                    other => return Err(format!("Unsupported FuncSet domain {:?} in Init", other)),
+                let elems = if let Expr::Ident(c) = domain.as_ref() {
+                    if let Ok(fs) = self.get_finite_set(c) {
+                        fs.to_vec()
+                    } else if let Some(v) = self.try_expand_static_set(domain) {
+                        v
+                    } else {
+                        return Err(format!("Unsupported FuncSet domain {:?} in Init", domain));
+                    }
+                } else if let Some(v) = self.try_expand_static_set(domain) {
+                    v
+                } else {
+                    return Err(format!("Unsupported FuncSet domain {:?} in Init", domain));
                 };
-                let elems = self.get_finite_set(&domain_name)?.to_vec();
-                let (elem_ty, choices) = self.resolve_init_value_set(&var_name, codomain)?;
                 let mut slots = BTreeMap::new();
                 for elem in &elems {
-                    let id = self.vars.len();
-                    self.vars.push(FlatVar {
-                        id,
-                        display_name: format!("{}[{}]", var_name, elem),
-                        btor_symbol: format!("{}__{}", var_name, sanitize_btor(elem)),
-                        ty: elem_ty.clone(),
-                        init: choices[0].clone(),
-                        init_choices: choices.clone(),
-                    });
-                    slots.insert(elem.clone(), VarLayout::Scalar(id));
+                    let disp = format!("{}[{}]", display_prefix, elem);
+                    let btor = format!("{}__{}", btor_prefix, sanitize_btor(elem));
+                    let sub =
+                        self.allocate_init_membership_layout(var_key, &disp, &btor, codomain)?;
+                    slots.insert(elem.clone(), sub);
                 }
-                self.layouts.insert(
-                    var_name,
-                    VarLayout::Map {
-                        domain: elems,
-                        slots,
-                    },
-                );
-                Ok(())
+                Ok(VarLayout::Map {
+                    domain: elems,
+                    slots,
+                })
             }
-            other => {
-                let (ty, choices) = self.resolve_init_value_set(&var_name, other)?;
+            Expr::Subset(inner) => {
+                let univ = self
+                    .try_expand_static_set(inner)
+                    .ok_or_else(|| format!("Unsupported SUBSET domain {:?} in Init", inner))?;
+                if univ.len() > 10 {
+                    return Err(format!(
+                        "Init SUBSET domain '{}' has {} elements (too many initial states)",
+                        display_prefix,
+                        univ.len()
+                    ));
+                }
+                let ty = ScalarType::BitSet(univ.clone());
+                let w = ty.bit_width();
+                let count = 1u64 << univ.len();
+                let choices: Vec<FlatExpr> = (0..count)
+                    .map(|m| FlatExpr::BitVecConst { value: m, width: w })
+                    .collect();
                 let id = self.vars.len();
                 self.vars.push(FlatVar {
                     id,
-                    display_name: var_name.clone(),
-                    btor_symbol: var_name.clone(),
+                    display_name: display_prefix.to_string(),
+                    btor_symbol: btor_prefix.to_string(),
                     ty,
                     init: choices[0].clone(),
                     init_choices: choices,
                 });
-                self.layouts.insert(var_name, VarLayout::Scalar(id));
-                Ok(())
+                Ok(VarLayout::Scalar(id))
+            }
+            other => {
+                let (ty, choices) = self.resolve_init_value_set(var_key, other)?;
+                let id = self.vars.len();
+                self.vars.push(FlatVar {
+                    id,
+                    display_name: display_prefix.to_string(),
+                    btor_symbol: btor_prefix.to_string(),
+                    ty,
+                    init: choices[0].clone(),
+                    init_choices: choices,
+                });
+                Ok(VarLayout::Scalar(id))
             }
         }
     }
@@ -1914,6 +2003,35 @@ impl<'a> Lowerer<'a> {
                             },
                         ));
                     }
+                }
+                if let Ok(fe) = self.lower_value_expr(other, &BTreeMap::new(), None, false) {
+                    let ty = match &fe {
+                        FlatExpr::Var(other_id) => self.vars[*other_id].ty.clone(),
+                        FlatExpr::BoolConst(_) | FlatExpr::Not(_) => ScalarType::Bool,
+                        FlatExpr::Binary { op, width, .. }
+                            if *width == 1
+                                && matches!(
+                                    op,
+                                    FlatBinOp::And
+                                        | FlatBinOp::Or
+                                        | FlatBinOp::Implies
+                                        | FlatBinOp::Eq
+                                        | FlatBinOp::Neq
+                                        | FlatBinOp::Ult
+                                        | FlatBinOp::Ulte
+                                        | FlatBinOp::Ugt
+                                        | FlatBinOp::Ugte
+                                        | FlatBinOp::Slt(_)
+                                        | FlatBinOp::Slte(_)
+                                        | FlatBinOp::Sgt(_)
+                                        | FlatBinOp::Sgte(_)
+                                ) =>
+                        {
+                            ScalarType::Bool
+                        }
+                        _ => ScalarType::UInt(fe.width(&self.vars, &self.inputs)),
+                    };
+                    return Ok((ty, fe));
                 }
                 Err(format!("Unsupported initial value: {:?}", other))
             }
@@ -3119,7 +3237,26 @@ impl<'a> Lowerer<'a> {
                 let choices: Vec<Expr> = match resolved_rhs {
                     Expr::Ident(n) if n == "BOOLEAN" => vec![Expr::Bool(false), Expr::Bool(true)],
                     Expr::SetEnum(elems) => elems.clone(),
-                    other => return Err(format!("Unsupported primed membership set {:?}", other)),
+                    other => {
+                        if let Some(elems) = self.try_expand_static_set_with_env(other, env) {
+                            elems
+                                .into_iter()
+                                .map(|e| {
+                                    if let Ok(v) = e.parse::<u64>() {
+                                        Expr::Int(v)
+                                    } else if e == "TRUE" {
+                                        Expr::Bool(true)
+                                    } else if e == "FALSE" {
+                                        Expr::Bool(false)
+                                    } else {
+                                        Expr::Str(e)
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            return Err(format!("Unsupported primed membership set {:?}", other));
+                        }
+                    }
                 };
                 let mut out = Vec::new();
                 for choice in choices {
@@ -3522,6 +3659,20 @@ impl<'a> Lowerer<'a> {
                 } else {
                     None
                 }
+            }
+            Expr::SetFilter { var, domain, pred } => {
+                let dom_elems = self.try_expand_static_set_with_env(domain, env)?;
+                let mut out = Vec::new();
+                for e in dom_elems {
+                    let mut child_env = env.clone();
+                    child_env.insert(var.clone(), EnvVal::ModelElem(e.clone()));
+                    if let Ok(FlatExpr::BoolConst(true)) =
+                        self.lower_value_expr(pred, &child_env, None, false)
+                    {
+                        out.push(e);
+                    }
+                }
+                Some(out)
             }
             Expr::SetEnum(elems) => {
                 let mut out = Vec::new();
@@ -7934,6 +8085,20 @@ fn resolve_finite_set_in_expr(
             lhs,
             ..
         } => resolve_finite_set_in_expr(lhs, finite_sets),
+        Expr::Binary {
+            op: BinOp::SetCup,
+            lhs,
+            rhs,
+        } => {
+            let mut out = resolve_finite_set_in_expr(lhs, finite_sets)?;
+            let r = resolve_finite_set_in_expr(rhs, finite_sets)?;
+            for elem in r {
+                if !out.contains(&elem) {
+                    out.push(elem);
+                }
+            }
+            Some(out)
+        }
         _ => None,
     }
 }

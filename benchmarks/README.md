@@ -26,6 +26,17 @@ This directory contains unmodified specifications from the official MIT-licensed
 | `DiningPhilosophers` (`N=9`, 9 `SF_vars`) | 1,332 / 6,978 | **0.10 s** (32 ms) / **7.2 MB** | 1.45 s / 83.7 MB | 7.11 s / 308.5 MB |
 | `DiningPhilosophers` (`N=11`, 11 `SF_vars`) | 6,382 / 40,627 | **0.30 s** (248 ms) / **9.1 MB** | 33.23 s / 108.2 MB | >150 s (timeout) |
 
+## CPU Comparison vs. Warpspec 0.1.0
+
+Warpspec's primary target is **CUDA GPU** acceleration, which was not benchmarked here (the test machine is a CPU-only AMD Ryzen laptop with no NVIDIA GPU). On CPU on the same hardware, both tools verify exact TLC state parity:
+
+| Benchmark | Distinct States | **Zorn 0.3** (Search / Wall) | Warpspec 0.1.0 CPU (Search / Warm Wall / Cold Wall) | Notes |
+|---|---:|---|---|---|
+| `EWD840` (`N=8`) | 786,942 | **0.45 s** / **0.50 s** (`--low-mem`) or **0.59 s** / **0.65 s** (`WF` live) | 2.56 s / 31.6 s / 52.3 s | Zorn compiles in ~4 ms (zero deps); Warpspec invokes `rustc` |
+| `TwoPhaseCommit` (7 RMs) | 296,448 | **0.09 s** / **0.14 s** | 0.13 s / 0.32 s / 10.3 s | Both match exact 296,448 states |
+| `Paxos` (`MaxBal=2`, dual `SYMMETRY`) | 17,153 | **0.17 s** / **0.55 s** | 0.44 s / 0.89 s / 31.3 s | Both match exact 17,153 canonical states |
+| `TwoPhaseCommit` (16 RMs, `16!` `SYMMETRY`) | 21,335 | **0.15 s** | Fails (>40,320 symmetry cap) | Zorn uses polynomial canonicalization |
+
 ## Polynomial `SYMMETRY` & Protocol Models
 
 | Benchmark | Canonical States | Zorn 0.3 Search Time | Notes |

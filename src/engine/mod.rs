@@ -541,6 +541,79 @@ impl StateWords for Box<[u64]> {
     }
 }
 
+struct LivenessFairnessCache {
+    use_bitmask: bool,
+    wf_en: Vec<u64>,
+    sf_en: Vec<u64>,
+    wf_edge: Vec<u64>,
+    sf_edge: Vec<u64>,
+    member_stamp: Vec<u32>,
+    cur_member_stamp: u32,
+    idx_stamp: Vec<u32>,
+    on_st_stamp: Vec<u32>,
+    idx_arr: Vec<u32>,
+    low_arr: Vec<u32>,
+    cur_tarjan_stamp: u32,
+}
+
+impl LivenessFairnessCache {
+    fn new(n_states: usize, n_edges: usize, n_wf: usize, n_sf: usize) -> Self {
+        const MAX_EDGE_CACHE: usize = 2_000_000;
+        let use_bitmask = n_wf < 64 && n_sf < 64;
+        Self {
+            use_bitmask,
+            wf_en: if use_bitmask && n_wf > 0 {
+                vec![u64::MAX; n_states]
+            } else {
+                Vec::new()
+            },
+            sf_en: if use_bitmask && n_sf > 0 {
+                vec![u64::MAX; n_states]
+            } else {
+                Vec::new()
+            },
+            wf_edge: if use_bitmask && n_wf > 0 && n_edges <= MAX_EDGE_CACHE {
+                vec![u64::MAX; n_edges]
+            } else {
+                Vec::new()
+            },
+            sf_edge: if use_bitmask && n_sf > 0 && n_edges <= MAX_EDGE_CACHE {
+                vec![u64::MAX; n_edges]
+            } else {
+                Vec::new()
+            },
+            member_stamp: vec![0; n_states],
+            cur_member_stamp: 0,
+            idx_stamp: vec![0; n_states],
+            on_st_stamp: vec![0; n_states],
+            idx_arr: vec![0; n_states],
+            low_arr: vec![0; n_states],
+            cur_tarjan_stamp: 0,
+        }
+    }
+
+    #[inline]
+    fn next_member_stamp(&mut self) -> u32 {
+        if self.cur_member_stamp == u32::MAX {
+            self.member_stamp.fill(0);
+            self.cur_member_stamp = 0;
+        }
+        self.cur_member_stamp += 1;
+        self.cur_member_stamp
+    }
+
+    #[inline]
+    fn next_tarjan_stamp(&mut self) -> u32 {
+        if self.cur_tarjan_stamp == u32::MAX {
+            self.idx_stamp.fill(0);
+            self.on_st_stamp.fill(0);
+            self.cur_tarjan_stamp = 0;
+        }
+        self.cur_tarjan_stamp += 1;
+        self.cur_tarjan_stamp
+    }
+}
+
 pub struct NativeEngine<'a> {
     sys: &'a FlatSystem,
     slots: Vec<VarSlot>,
@@ -558,6 +631,8 @@ pub struct NativeEngine<'a> {
     conflicts: Vec<Vec<usize>>,
     guard_nes: Vec<Vec<(ProgSlice, Vec<usize>)>>,
     invisible: Vec<bool>,
+    invisible_count: usize,
+    por_has_prunable_cluster: bool,
     indep_ratio: f64,
     symmetry: Option<CompiledSymmetry>,
 }
@@ -712,6 +787,36 @@ impl<'a> NativeEngine<'a> {
             }
         }
 
+        let invisible_count = invisible.iter().filter(|&&v| v).count();
+        let mut por_has_prunable_cluster = false;
+        if invisible_count > 0 && n > 1 {
+            let mut seen = vec![false; n];
+            let mut stack = Vec::with_capacity(n);
+            for seed in 0..n {
+                if !invisible[seed] {
+                    continue;
+                }
+                seen.fill(false);
+                stack.clear();
+                seen[seed] = true;
+                stack.push(seed);
+                let mut count = 0usize;
+                while let Some(x) = stack.pop() {
+                    count += 1;
+                    for &y in &conflicts[x] {
+                        if !seen[y] {
+                            seen[y] = true;
+                            stack.push(y);
+                        }
+                    }
+                }
+                if count < n {
+                    por_has_prunable_cluster = true;
+                    break;
+                }
+            }
+        }
+
         let (indep, total_pairs) = sys.independent_action_pair_stats();
         let indep_ratio = if total_pairs > 0 {
             indep as f64 / total_pairs as f64
@@ -736,6 +841,8 @@ impl<'a> NativeEngine<'a> {
             conflicts,
             guard_nes,
             invisible,
+            invisible_count,
+            por_has_prunable_cluster,
             indep_ratio,
             symmetry: CompiledSymmetry::from_spec(&sys.symmetry),
         }
@@ -1611,7 +1718,14 @@ impl<'a> NativeEngine<'a> {
         if opts.force_por {
             return true;
         }
-        if self.sys.actions.len() > 64 && self.indep_ratio < 0.50 {
+        if self.invisible_count == 0 || !self.por_has_prunable_cluster {
+            return false;
+        }
+        let n = self.sys.actions.len();
+        if opts.workers > 1 && (self.invisible_count * 2 < n || self.indep_ratio < 0.50) {
+            return false;
+        }
+        if n > 64 && self.indep_ratio < 0.50 {
             return false;
         }
         true
@@ -2167,13 +2281,29 @@ impl<'a> NativeEngine<'a> {
     ) -> Option<(String, Vec<(Option<String>, S)>)> {
         let n = all_states.len();
         let empty_inputs: [u64; 0] = [];
+        let mut cache = LivenessFairnessCache::new(
+            n,
+            adj_targets.len(),
+            self.wf_groups.len(),
+            self.sf_groups.len(),
+        );
+        let mut is_not_q = vec![false; n];
+        let mut reach_bad = vec![false; n];
+        let mut index_of = vec![u32::MAX; n];
+        let mut lowlink = vec![0u32; n];
+        let mut on_stack = vec![false; n];
+        let mut queue = VecDeque::new();
+        let mut bad_nodes: Vec<u32> = Vec::new();
+        let mut tarjan_stack: Vec<u32> = Vec::new();
+        let mut call_stack: Vec<(u32, usize)> = Vec::new();
 
         for lp in &self.liveness {
             for &(p_prog, q_prog) in &lp.obligations {
                 // 1. Find all `~Q` states reachable from a `P /\ ~Q` state without passing through `Q`.
-                let mut is_not_q = vec![false; n];
-                let mut reach_bad = vec![false; n];
-                let mut queue = VecDeque::new();
+                is_not_q.fill(false);
+                reach_bad.fill(false);
+                queue.clear();
+                bad_nodes.clear();
 
                 for (i, st) in all_states.iter().enumerate() {
                     let s = st.as_slice();
@@ -2186,7 +2316,6 @@ impl<'a> NativeEngine<'a> {
                     }
                 }
 
-                let mut bad_nodes: Vec<u32> = Vec::new();
                 while let Some(u) = queue.pop_front() {
                     bad_nodes.push(u);
                     let start = adj_offsets[u as usize] as usize;
@@ -2205,10 +2334,15 @@ impl<'a> NativeEngine<'a> {
 
                 // 2. Check for fair stuttering state `s` in `bad_nodes` (no `WF_k` or `SF_k` enabled at `s`).
                 for &u in &bad_nodes {
-                    let st = &all_states[u as usize];
-                    let any_fair_enabled = (0..self.wf_groups.len())
-                        .any(|k| self.wf_enabled_at(k, st))
-                        || (0..self.sf_groups.len()).any(|k| self.sf_enabled_at(k, st));
+                    let any_fair_enabled = if cache.use_bitmask {
+                        (self.cached_wf_en(&mut cache, u as usize, &all_states[u as usize])
+                            | self.cached_sf_en(&mut cache, u as usize, &all_states[u as usize]))
+                            != 0
+                    } else {
+                        let st = &all_states[u as usize];
+                        (0..self.wf_groups.len()).any(|k| self.wf_enabled_at(k, st))
+                            || (0..self.sf_groups.len()).any(|k| self.sf_enabled_at(k, st))
+                    };
                     if !any_fair_enabled {
                         let trace = self.reconstruct_liveness_stutter(u, all_states, parents);
                         return Some((lp.name.clone(), trace));
@@ -2216,14 +2350,13 @@ impl<'a> NativeEngine<'a> {
                 }
 
                 // 3. Iterative Tarjan SCC on subgraph induced by `reach_bad`.
-                let mut index_of = vec![u32::MAX; n];
-                let mut lowlink = vec![0u32; n];
-                let mut on_stack = vec![false; n];
-                let mut tarjan_stack: Vec<u32> = Vec::new();
+                for &u in &bad_nodes {
+                    index_of[u as usize] = u32::MAX;
+                    on_stack[u as usize] = false;
+                }
+                tarjan_stack.clear();
+                call_stack.clear();
                 let mut next_index: u32 = 0;
-
-                // Iterative DFS call stack: (node, edge_cursor)
-                let mut call_stack: Vec<(u32, usize)> = Vec::new();
 
                 for &root in &bad_nodes {
                     if index_of[root as usize] != u32::MAX {
@@ -2283,6 +2416,7 @@ impl<'a> NativeEngine<'a> {
                                         all_states,
                                         adj_offsets,
                                         adj_targets,
+                                        &mut cache,
                                     ) {
                                         let trace = self.reconstruct_liveness_lasso(
                                             &fair_scc,
@@ -2320,13 +2454,16 @@ impl<'a> NativeEngine<'a> {
         let n = self.sys.actions.len();
         let mut best: Option<Vec<usize>> = None;
         let state_slice = state.as_slice();
+        let mut in_set = vec![false; n];
+        let mut stack = Vec::with_capacity(n);
 
         for &seed in enabled {
             if !self.invisible[seed] {
                 continue;
             }
-            let mut in_set = vec![false; n];
-            let mut stack = vec![seed];
+            in_set.fill(false);
+            stack.clear();
+            stack.push(seed);
             in_set[seed] = true;
 
             while let Some(x) = stack.pop() {
@@ -3128,173 +3265,456 @@ impl<'a> NativeEngine<'a> {
         fallback
     }
 
+    #[inline]
+    fn cached_wf_en<S: StateWords>(
+        &self,
+        cache: &mut LivenessFairnessCache,
+        u: usize,
+        state: &S,
+    ) -> u64 {
+        if self.wf_groups.is_empty() {
+            return 0;
+        }
+        let cached = cache.wf_en[u];
+        if cached != u64::MAX {
+            return cached;
+        }
+        let mut mask = 0u64;
+        for k in 0..self.wf_groups.len() {
+            if self.wf_enabled_at(k, state) {
+                mask |= 1u64 << k;
+            }
+        }
+        cache.wf_en[u] = mask;
+        mask
+    }
+
+    #[inline]
+    fn cached_sf_en<S: StateWords>(
+        &self,
+        cache: &mut LivenessFairnessCache,
+        u: usize,
+        state: &S,
+    ) -> u64 {
+        if self.sf_groups.is_empty() {
+            return 0;
+        }
+        let cached = cache.sf_en[u];
+        if cached != u64::MAX {
+            return cached;
+        }
+        let mut mask = 0u64;
+        for k in 0..self.sf_groups.len() {
+            if self.sf_enabled_at(k, state) {
+                mask |= 1u64 << k;
+            }
+        }
+        cache.sf_en[u] = mask;
+        mask
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn edge_wf_taken_mask<S: StateWords>(
+        &self,
+        cache: &mut LivenessFairnessCache,
+        e_idx: usize,
+        u: usize,
+        v: usize,
+        u_en: u64,
+        needed: u64,
+        all_states: &[S],
+    ) -> u64 {
+        if u == v || (u_en & needed) == 0 {
+            return 0;
+        }
+        if !cache.wf_edge.is_empty() {
+            let cached = cache.wf_edge[e_idx];
+            if cached != u64::MAX {
+                return cached;
+            }
+            let mut mask = 0u64;
+            let mut m = u_en;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.wf_taken_by_edge(k, &all_states[u], &all_states[v]) {
+                    mask |= 1u64 << k;
+                }
+            }
+            cache.wf_edge[e_idx] = mask;
+            return mask;
+        }
+        let mut mask = 0u64;
+        let mut m = u_en & needed;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.wf_taken_by_edge(k, &all_states[u], &all_states[v]) {
+                mask |= 1u64 << k;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn edge_sf_taken_mask<S: StateWords>(
+        &self,
+        cache: &mut LivenessFairnessCache,
+        e_idx: usize,
+        u: usize,
+        v: usize,
+        u_en: u64,
+        needed: u64,
+        all_states: &[S],
+    ) -> u64 {
+        if u == v || (u_en & needed) == 0 {
+            return 0;
+        }
+        if !cache.sf_edge.is_empty() {
+            let cached = cache.sf_edge[e_idx];
+            if cached != u64::MAX {
+                return cached;
+            }
+            let mut mask = 0u64;
+            let mut m = u_en;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.sf_taken_by_edge(k, &all_states[u], &all_states[v]) {
+                    mask |= 1u64 << k;
+                }
+            }
+            cache.sf_edge[e_idx] = mask;
+            return mask;
+        }
+        let mut mask = 0u64;
+        let mut m = u_en & needed;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.sf_taken_by_edge(k, &all_states[u], &all_states[v]) {
+                mask |= 1u64 << k;
+            }
+        }
+        mask
+    }
+
     /// Emerson-Lei / Tarjan fixpoint for combined Weak Fairness (`WF_vars`) + Strong Fairness (`SF_vars`):
     /// returns `Some((scc, scc_set))` iff a non-trivial sub-SCC satisfies every WF and SF group.
+    /// Prunes all unsatisfied SF groups simultaneously per pass using dense stamped arrays (zero hash maps).
     fn find_fair_scc_fixpoint<S: StateWords>(
         &self,
         initial_scc: Vec<u32>,
         all_states: &[S],
         adj_offsets: &[u32],
         adj_targets: &[u32],
+        cache: &mut LivenessFairnessCache,
     ) -> Option<(Vec<u32>, FxHashSet<u32>)> {
         let mut worklist: Vec<Vec<u32>> = vec![initial_scc];
+        let mut t_stack: Vec<u32> = Vec::new();
+        let mut c_stack: Vec<(u32, usize)> = Vec::new();
+        let wf_all_mask: u64 = if self.wf_groups.len() < 64 {
+            (1u64 << self.wf_groups.len()) - 1
+        } else {
+            0
+        };
+
         while let Some(scc) = worklist.pop() {
             if scc.len() < 2 {
                 continue;
             }
-            let scc_set: FxHashSet<u32> = scc.iter().copied().collect();
+            let scc_stamp = cache.next_member_stamp();
+            for &u in &scc {
+                cache.member_stamp[u as usize] = scc_stamp;
+            }
 
-            // 1. Check all WF_k: satisfied iff some state disables WF_k OR some internal edge takes WF_k.
-            let mut all_wf_ok = true;
-            for wf_idx in 0..self.wf_groups.len() {
-                let mut sat = scc
-                    .iter()
-                    .any(|&u| !self.wf_enabled_at(wf_idx, &all_states[u as usize]));
-                if !sat {
-                    'wf_scan: for &u in &scc {
+            if cache.use_bitmask {
+                // 1. Check all WF_k simultaneously: satisfied iff some state disables WF_k OR some internal edge takes WF_k.
+                let mut always_wf = wf_all_mask;
+                if always_wf != 0 {
+                    for &u in &scc {
+                        always_wf &= self.cached_wf_en(cache, u as usize, &all_states[u as usize]);
+                        if always_wf == 0 {
+                            break;
+                        }
+                    }
+                    if always_wf != 0 {
+                        'wf_edges: for &u in &scc {
+                            let u_en =
+                                self.cached_wf_en(cache, u as usize, &all_states[u as usize]);
+                            if (u_en & always_wf) == 0 {
+                                continue;
+                            }
+                            let s = adj_offsets[u as usize] as usize;
+                            let e = adj_offsets[u as usize + 1] as usize;
+                            for (offset, &v_nb) in adj_targets[s..e].iter().enumerate() {
+                                if v_nb != u && cache.member_stamp[v_nb as usize] == scc_stamp {
+                                    let taken = self.edge_wf_taken_mask(
+                                        cache,
+                                        s + offset,
+                                        u as usize,
+                                        v_nb as usize,
+                                        u_en,
+                                        always_wf,
+                                        all_states,
+                                    );
+                                    always_wf &= !taken;
+                                    if always_wf == 0 {
+                                        break 'wf_edges;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if always_wf != 0 {
+                        continue;
+                    }
+                }
+
+                // 2. Check all SF_k simultaneously: satisfied iff NO state enables SF_k OR some internal edge takes SF_k.
+                let mut bad_sf = 0u64;
+                if !self.sf_groups.is_empty() {
+                    for &u in &scc {
+                        bad_sf |= self.cached_sf_en(cache, u as usize, &all_states[u as usize]);
+                    }
+                    if bad_sf != 0 {
+                        'sf_edges: for &u in &scc {
+                            let u_en =
+                                self.cached_sf_en(cache, u as usize, &all_states[u as usize]);
+                            if (u_en & bad_sf) == 0 {
+                                continue;
+                            }
+                            let s = adj_offsets[u as usize] as usize;
+                            let e = adj_offsets[u as usize + 1] as usize;
+                            for (offset, &v_nb) in adj_targets[s..e].iter().enumerate() {
+                                if v_nb != u && cache.member_stamp[v_nb as usize] == scc_stamp {
+                                    let taken = self.edge_sf_taken_mask(
+                                        cache,
+                                        s + offset,
+                                        u as usize,
+                                        v_nb as usize,
+                                        u_en,
+                                        bad_sf,
+                                        all_states,
+                                    );
+                                    bad_sf &= !taken;
+                                    if bad_sf == 0 {
+                                        break 'sf_edges;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if bad_sf == 0 {
+                    let scc_set: FxHashSet<u32> = scc.iter().copied().collect();
+                    return Some((scc, scc_set));
+                }
+
+                // 3. Simultaneous monotone pruning: remove every state enabling ANY failing SF_k.
+                let rem_stamp = cache.next_member_stamp();
+                let mut remaining: Vec<u32> = Vec::with_capacity(scc.len());
+                for u in scc {
+                    if (cache.sf_en[u as usize] & bad_sf) == 0 {
+                        cache.member_stamp[u as usize] = rem_stamp;
+                        remaining.push(u);
+                    }
+                }
+                if remaining.len() < 2 {
+                    continue;
+                }
+                Self::decompose_sub_sccs(
+                    &remaining,
+                    rem_stamp,
+                    adj_offsets,
+                    adj_targets,
+                    cache,
+                    &mut t_stack,
+                    &mut c_stack,
+                    &mut worklist,
+                );
+            } else {
+                // General fallback for >= 64 WF or SF groups (still uses dense stamped Tarjan and simultaneous SF pruning).
+                let mut all_wf_ok = true;
+                for wf_idx in 0..self.wf_groups.len() {
+                    let mut sat = scc
+                        .iter()
+                        .any(|&u| !self.wf_enabled_at(wf_idx, &all_states[u as usize]));
+                    if !sat {
+                        'wf_scan: for &u in &scc {
+                            let s = adj_offsets[u as usize] as usize;
+                            let e = adj_offsets[u as usize + 1] as usize;
+                            for &v_nb in &adj_targets[s..e] {
+                                if v_nb != u
+                                    && cache.member_stamp[v_nb as usize] == scc_stamp
+                                    && self.wf_taken_by_edge(
+                                        wf_idx,
+                                        &all_states[u as usize],
+                                        &all_states[v_nb as usize],
+                                    )
+                                {
+                                    sat = true;
+                                    break 'wf_scan;
+                                }
+                            }
+                        }
+                    }
+                    if !sat {
+                        all_wf_ok = false;
+                        break;
+                    }
+                }
+                if !all_wf_ok {
+                    continue;
+                }
+
+                let mut bad_sfs: Vec<usize> = Vec::new();
+                for sf_idx in 0..self.sf_groups.len() {
+                    let any_enabled = scc
+                        .iter()
+                        .any(|&u| self.sf_enabled_at(sf_idx, &all_states[u as usize]));
+                    if !any_enabled {
+                        continue;
+                    }
+                    let mut taken = false;
+                    'sf_scan: for &u in &scc {
                         let s = adj_offsets[u as usize] as usize;
                         let e = adj_offsets[u as usize + 1] as usize;
                         for &v_nb in &adj_targets[s..e] {
                             if v_nb != u
-                                && scc_set.contains(&v_nb)
-                                && self.wf_taken_by_edge(
-                                    wf_idx,
+                                && cache.member_stamp[v_nb as usize] == scc_stamp
+                                && self.sf_taken_by_edge(
+                                    sf_idx,
                                     &all_states[u as usize],
                                     &all_states[v_nb as usize],
                                 )
                             {
-                                sat = true;
-                                break 'wf_scan;
+                                taken = true;
+                                break 'sf_scan;
                             }
                         }
                     }
-                }
-                if !sat {
-                    all_wf_ok = false;
-                    break;
-                }
-            }
-            if !all_wf_ok {
-                continue;
-            }
-
-            // 2. Check all SF_k: satisfied iff NO state enables SF_k OR some internal edge takes SF_k.
-            // If an SF_k is enabled at some state in `scc` and never taken inside `scc`,
-            // prune all states where SF_k is enabled and decompose the surviving subgraph into sub-SCCs.
-            let mut bad_sf: Option<usize> = None;
-            for sf_idx in 0..self.sf_groups.len() {
-                let any_enabled = scc
-                    .iter()
-                    .any(|&u| self.sf_enabled_at(sf_idx, &all_states[u as usize]));
-                if !any_enabled {
-                    continue;
-                }
-                let mut taken = false;
-                'sf_scan: for &u in &scc {
-                    let s = adj_offsets[u as usize] as usize;
-                    let e = adj_offsets[u as usize + 1] as usize;
-                    for &v_nb in &adj_targets[s..e] {
-                        if v_nb != u
-                            && scc_set.contains(&v_nb)
-                            && self.sf_taken_by_edge(
-                                sf_idx,
-                                &all_states[u as usize],
-                                &all_states[v_nb as usize],
-                            )
-                        {
-                            taken = true;
-                            break 'sf_scan;
-                        }
+                    if !taken {
+                        bad_sfs.push(sf_idx);
                     }
                 }
-                if !taken {
-                    bad_sf = Some(sf_idx);
-                    break;
+
+                if bad_sfs.is_empty() {
+                    let scc_set: FxHashSet<u32> = scc.iter().copied().collect();
+                    return Some((scc, scc_set));
                 }
-            }
 
-            let Some(sf_idx) = bad_sf else {
-                return Some((scc, scc_set));
-            };
-
-            let remaining: Vec<u32> = scc
-                .into_iter()
-                .filter(|&u| !self.sf_enabled_at(sf_idx, &all_states[u as usize]))
-                .collect();
-            if remaining.len() < 2 {
-                continue;
-            }
-            let rem_set: FxHashSet<u32> = remaining.iter().copied().collect();
-            let mut idx_map: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher::default());
-            let mut low_map: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher::default());
-            let mut on_st: FxHashSet<u32> = FxHashSet::with_hasher(FxBuildHasher::default());
-            let mut t_stack: Vec<u32> = Vec::new();
-            let mut c_stack: Vec<(u32, usize)> = Vec::new();
-            let mut next_i: u32 = 0;
-
-            for &root in &remaining {
-                if idx_map.contains_key(&root) {
+                let rem_stamp = cache.next_member_stamp();
+                let mut remaining: Vec<u32> = Vec::with_capacity(scc.len());
+                for u in scc {
+                    let st = &all_states[u as usize];
+                    if !bad_sfs.iter().any(|&k| self.sf_enabled_at(k, st)) {
+                        cache.member_stamp[u as usize] = rem_stamp;
+                        remaining.push(u);
+                    }
+                }
+                if remaining.len() < 2 {
                     continue;
                 }
-                idx_map.insert(root, next_i);
-                low_map.insert(root, next_i);
-                next_i += 1;
-                t_stack.push(root);
-                on_st.insert(root);
-                c_stack.push((root, adj_offsets[root as usize] as usize));
+                Self::decompose_sub_sccs(
+                    &remaining,
+                    rem_stamp,
+                    adj_offsets,
+                    adj_targets,
+                    cache,
+                    &mut t_stack,
+                    &mut c_stack,
+                    &mut worklist,
+                );
+            }
+        }
+        None
+    }
 
-                while let Some((v, cursor)) = c_stack.last_mut() {
-                    let v_u = *v;
-                    let edge_end = adj_offsets[v_u as usize + 1] as usize;
-                    if *cursor < edge_end {
-                        let w = adj_targets[*cursor];
-                        *cursor += 1;
-                        if !rem_set.contains(&w) {
-                            continue;
+    #[allow(clippy::too_many_arguments)]
+    fn decompose_sub_sccs(
+        remaining: &[u32],
+        rem_stamp: u32,
+        adj_offsets: &[u32],
+        adj_targets: &[u32],
+        cache: &mut LivenessFairnessCache,
+        t_stack: &mut Vec<u32>,
+        c_stack: &mut Vec<(u32, usize)>,
+        worklist: &mut Vec<Vec<u32>>,
+    ) {
+        let tarjan_stamp = cache.next_tarjan_stamp();
+        t_stack.clear();
+        c_stack.clear();
+        let mut next_i: u32 = 0;
+
+        for &root in remaining {
+            let r_u = root as usize;
+            if cache.idx_stamp[r_u] == tarjan_stamp {
+                continue;
+            }
+            cache.idx_stamp[r_u] = tarjan_stamp;
+            cache.idx_arr[r_u] = next_i;
+            cache.low_arr[r_u] = next_i;
+            next_i += 1;
+            t_stack.push(root);
+            cache.on_st_stamp[r_u] = tarjan_stamp;
+            c_stack.push((root, adj_offsets[r_u] as usize));
+
+            while let Some((v, cursor)) = c_stack.last_mut() {
+                let v_u = *v as usize;
+                let edge_end = adj_offsets[v_u + 1] as usize;
+                if *cursor < edge_end {
+                    let w = adj_targets[*cursor];
+                    *cursor += 1;
+                    let w_u = w as usize;
+                    if cache.member_stamp[w_u] != rem_stamp {
+                        continue;
+                    }
+                    if cache.idx_stamp[w_u] != tarjan_stamp {
+                        cache.idx_stamp[w_u] = tarjan_stamp;
+                        cache.idx_arr[w_u] = next_i;
+                        cache.low_arr[w_u] = next_i;
+                        next_i += 1;
+                        t_stack.push(w);
+                        cache.on_st_stamp[w_u] = tarjan_stamp;
+                        c_stack.push((w, adj_offsets[w_u] as usize));
+                    } else if cache.on_st_stamp[w_u] == tarjan_stamp {
+                        let wi = cache.idx_arr[w_u];
+                        if wi < cache.low_arr[v_u] {
+                            cache.low_arr[v_u] = wi;
                         }
-                        if let std::collections::hash_map::Entry::Vacant(e) = idx_map.entry(w) {
-                            e.insert(next_i);
-                            low_map.insert(w, next_i);
-                            next_i += 1;
-                            t_stack.push(w);
-                            on_st.insert(w);
-                            c_stack.push((w, adj_offsets[w as usize] as usize));
-                        } else if on_st.contains(&w) {
-                            let wi = idx_map[&w];
-                            let vl = low_map.get_mut(&v_u).unwrap();
-                            if wi < *vl {
-                                *vl = wi;
+                    }
+                } else {
+                    let finished = *v;
+                    let f_u = finished as usize;
+                    c_stack.pop();
+                    if let Some((parent_v, _)) = c_stack.last() {
+                        let fl = cache.low_arr[f_u];
+                        let p_u = *parent_v as usize;
+                        if fl < cache.low_arr[p_u] {
+                            cache.low_arr[p_u] = fl;
+                        }
+                    }
+                    if cache.low_arr[f_u] == cache.idx_arr[f_u] {
+                        let mut sub = Vec::new();
+                        loop {
+                            let w = t_stack.pop().unwrap();
+                            cache.on_st_stamp[w as usize] = 0;
+                            sub.push(w);
+                            if w == finished {
+                                break;
                             }
                         }
-                    } else {
-                        let finished = v_u;
-                        c_stack.pop();
-                        if let Some((parent_v, _)) = c_stack.last() {
-                            let fl = low_map[&finished];
-                            let pl = low_map.get_mut(parent_v).unwrap();
-                            if fl < *pl {
-                                *pl = fl;
-                            }
-                        }
-                        if low_map[&finished] == idx_map[&finished] {
-                            let mut sub = Vec::new();
-                            loop {
-                                let w = t_stack.pop().unwrap();
-                                on_st.remove(&w);
-                                sub.push(w);
-                                if w == finished {
-                                    break;
-                                }
-                            }
-                            if sub.len() >= 2 {
-                                worklist.push(sub);
-                            }
+                        if sub.len() >= 2 {
+                            worklist.push(sub);
                         }
                     }
                 }
             }
         }
-        None
     }
 
     fn find_transition_action_name<S: StateWords>(&self, from: &S, to: &S) -> String {

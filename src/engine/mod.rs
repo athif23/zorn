@@ -618,6 +618,7 @@ pub struct NativeEngine<'a> {
     sys: &'a FlatSystem,
     slots: Vec<VarSlot>,
     num_words: usize,
+    packed_bits: u32,
     code: Vec<Inst>,
     actions: Vec<CompiledAction>,
     all_actions: Vec<usize>,
@@ -639,41 +640,8 @@ pub struct NativeEngine<'a> {
 
 impl<'a> NativeEngine<'a> {
     pub fn new(sys: &'a FlatSystem) -> Self {
-        let mut slots = Vec::with_capacity(sys.vars.len());
-        let mut word_idx: usize = 0;
-        let mut bit_in_word: u32 = 0;
-        for v in &sys.vars {
-            let width = v.ty.bit_width().max(1);
-            if bit_in_word + width > 64 {
-                word_idx += 1;
-                bit_in_word = 0;
-            }
-            let mask = if width >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << width) - 1
-            };
-            let clear_mask = !(mask.wrapping_shl(bit_in_word));
-            slots.push(VarSlot {
-                word_idx: word_idx as u16,
-                shift: bit_in_word as u8,
-                width: width as u8,
-                mask,
-                clear_mask,
-            });
-            bit_in_word += width;
-            if bit_in_word >= 64 {
-                word_idx += 1;
-                bit_in_word = 0;
-            }
-        }
-        let num_words = if sys.vars.is_empty() {
-            1
-        } else if bit_in_word == 0 {
-            word_idx
-        } else {
-            word_idx + 1
-        };
+        let packed_widths = infer_packed_widths(sys);
+        let (slots, num_words, packed_bits) = pack_var_slots(&packed_widths);
 
         let mut code = Vec::new();
         let inv_prog = compile_expr_to_slice(&sys.invariant, &mut code);
@@ -828,6 +796,7 @@ impl<'a> NativeEngine<'a> {
             sys,
             slots,
             num_words,
+            packed_bits,
             code,
             actions: compiled_actions,
             all_actions,
@@ -849,6 +818,14 @@ impl<'a> NativeEngine<'a> {
     }
     pub fn symmetry_active(&self) -> bool {
         self.symmetry.is_some()
+    }
+
+    pub fn packed_bits(&self) -> u32 {
+        self.packed_bits
+    }
+
+    pub fn num_words(&self) -> usize {
+        self.num_words
     }
 
     #[inline]
@@ -4204,6 +4181,353 @@ fn flush_shard_batches<S: StateWords, const N: usize>(
             }
         }
     }
+}
+
+fn infer_packed_widths(sys: &FlatSystem) -> Vec<u32> {
+    let n = sys.vars.len();
+    let mut widths: Vec<u32> = sys
+        .vars
+        .iter()
+        .map(|v| v.ty.bit_width().clamp(1, 64))
+        .collect();
+    if n == 0 {
+        return widths;
+    }
+
+    // Track provably sound non-negative upper bounds for every variable:
+    // Some(m) means 0 <= val <= m inductively across Init and all Next actions;
+    // None means unbounded (Top -> keeps original bit width).
+    let mut bounds: Vec<Option<u64>> = sys
+        .vars
+        .iter()
+        .map(|v| match &v.ty {
+            ScalarType::Bool => Some(1),
+            ScalarType::UInt(_) => Some(0),
+            ScalarType::Enum(variants) => Some((variants.len().max(1) - 1) as u64),
+            ScalarType::BitSet(u) => Some(width_mask((u.len() as u32).clamp(1, 64))),
+            ScalarType::IntBitSet(w) => Some(width_mask((*w).clamp(1, 64))),
+            ScalarType::PairBitSet { .. } => Some(width_mask(v.ty.bit_width().clamp(1, 64))),
+            ScalarType::SInt(_) | ScalarType::OptInt { .. } => None,
+        })
+        .collect();
+
+    let is_uint: Vec<bool> = sys
+        .vars
+        .iter()
+        .map(|v| matches!(v.ty, ScalarType::UInt(w) if w > 1))
+        .collect();
+
+    // Pre-extract action guard bounds per (action, var_id) once.
+    let mut conjuncts = Vec::new();
+    let action_guard_bounds: Vec<Vec<(u64, Option<u64>)>> = sys
+        .actions
+        .iter()
+        .map(|act| {
+            conjuncts.clear();
+            flatten_flat_and(&act.guard, &mut conjuncts);
+            let mut g_bounds = vec![(0u64, None); n];
+            extract_guard_bounds(&conjuncts, &mut g_bounds);
+            g_bounds
+        })
+        .collect();
+
+    // Fixed-point iteration with sound widening to Top (None) if any variable keeps growing.
+    let mut widened_any = true;
+    while widened_any {
+        widened_any = false;
+        let max_iters = 32usize;
+        let mut last_changed: Vec<usize> = Vec::new();
+
+        for iter in 0..max_iters {
+            last_changed.clear();
+            for v in &sys.vars {
+                let vid = v.id;
+                if !is_uint[vid] || bounds[vid].is_none() {
+                    continue;
+                }
+                let orig_w = widths[vid];
+                let orig_mask = width_mask(orig_w);
+                let mut next_ub = bounds[vid];
+
+                let choices: &[FlatExpr] = if v.init_choices.is_empty() {
+                    std::slice::from_ref(&v.init)
+                } else {
+                    v.init_choices.as_slice()
+                };
+                for init_e in choices {
+                    let ub = eval_expr_upper_bound(init_e, &bounds, None, orig_mask);
+                    next_ub = join_ub(next_ub, ub, orig_mask);
+                }
+
+                for (a_idx, act) in sys.actions.iter().enumerate() {
+                    if let Some(rhs) = act.updates.get(&vid) {
+                        let ub = eval_expr_upper_bound(
+                            rhs,
+                            &bounds,
+                            Some(&action_guard_bounds[a_idx]),
+                            orig_mask,
+                        );
+                        next_ub = join_ub(next_ub, ub, orig_mask);
+                        if next_ub.is_none() {
+                            break;
+                        }
+                    }
+                }
+
+                if next_ub != bounds[vid] {
+                    bounds[vid] = next_ub;
+                    last_changed.push(vid);
+                }
+            }
+
+            if last_changed.is_empty() {
+                break;
+            }
+            if iter + 1 == max_iters {
+                // Did not stabilize (e.g. unguarded x' = x + 1); widen still-growing vars to Top.
+                for &vid in &last_changed {
+                    bounds[vid] = None;
+                }
+                widened_any = true;
+            }
+        }
+    }
+
+    for v in &sys.vars {
+        if is_uint[v.id] {
+            if let Some(max_val) = bounds[v.id] {
+                let tight = (64 - max_val.leading_zeros()).max(1);
+                widths[v.id] = tight.min(widths[v.id]);
+            }
+        }
+    }
+
+    // Symmetry soundness: all variables in the same symmetry family must share one packed width.
+    if sys.symmetry.is_active() {
+        for fam in &sys.symmetry.families {
+            let fam_max = fam.var_ids.iter().map(|&id| widths[id]).max().unwrap_or(1);
+            for &id in &fam.var_ids {
+                widths[id] = fam_max;
+            }
+        }
+    }
+
+    widths
+}
+
+fn join_ub(a: Option<u64>, b: Option<u64>, orig_mask: u64) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let m = x.max(y);
+            if m <= orig_mask {
+                Some(m)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_guard_bounds(conjuncts: &[FlatExpr], g_bounds: &mut [(u64, Option<u64>)]) {
+    for c in conjuncts {
+        if let FlatExpr::Binary { op, lhs, rhs, .. } = c {
+            let (var_id, val, swapped) = match (lhs.as_ref(), rhs.as_ref()) {
+                (FlatExpr::Var(id), FlatExpr::BitVecConst { value, .. }) => (*id, *value, false),
+                (FlatExpr::BitVecConst { value, .. }, FlatExpr::Var(id)) => (*id, *value, true),
+                _ => continue,
+            };
+            if var_id >= g_bounds.len() {
+                continue;
+            }
+            let (lo, hi) = &mut g_bounds[var_id];
+            match (op, swapped) {
+                (FlatBinOp::Eq, _) => {
+                    *lo = (*lo).max(val);
+                    *hi = Some(hi.map_or(val, |cur| cur.min(val)));
+                }
+                (FlatBinOp::Neq, _) if val == 0 => {
+                    *lo = (*lo).max(1);
+                }
+                (FlatBinOp::Ult, false) | (FlatBinOp::Ugt, true) => {
+                    if val > 0 {
+                        let u = val - 1;
+                        *hi = Some(hi.map_or(u, |cur| cur.min(u)));
+                    }
+                }
+                (FlatBinOp::Ulte, false) | (FlatBinOp::Ugte, true) => {
+                    *hi = Some(hi.map_or(val, |cur| cur.min(val)));
+                }
+                (FlatBinOp::Ugt, false) | (FlatBinOp::Ult, true) => {
+                    if val < u64::MAX {
+                        *lo = (*lo).max(val + 1);
+                    }
+                }
+                (FlatBinOp::Ugte, false) | (FlatBinOp::Ulte, true) => {
+                    *lo = (*lo).max(val);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn eval_expr_upper_bound(
+    expr: &FlatExpr,
+    bounds: &[Option<u64>],
+    guard_bounds: Option<&[(u64, Option<u64>)]>,
+    orig_mask: u64,
+) -> Option<u64> {
+    match expr {
+        FlatExpr::BoolConst(b) => Some(u64::from(*b)),
+        FlatExpr::BitVecConst { value, .. } => Some(*value),
+        FlatExpr::Var(id) => {
+            let b = bounds.get(*id).copied().flatten();
+            let g_hi = guard_bounds.and_then(|gb| gb.get(*id).and_then(|&(_, hi)| hi));
+            match (b, g_hi) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) => Some(x),
+                (None, Some(y)) => Some(y),
+                (None, None) => None,
+            }
+        }
+        FlatExpr::Ite {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => {
+            // Refine guard bounds inside then_br with cond conjuncts (e.g. IF x < 10 THEN x + 1 ELSE 0).
+            let mut then_gb;
+            let then_gb_ref = if let Some(base) = guard_bounds {
+                let mut cond_conj = Vec::new();
+                flatten_flat_and(cond, &mut cond_conj);
+                then_gb = base.to_vec();
+                extract_guard_bounds(&cond_conj, &mut then_gb);
+                Some(then_gb.as_slice())
+            } else {
+                let mut cond_conj = Vec::new();
+                flatten_flat_and(cond, &mut cond_conj);
+                then_gb = vec![(0u64, None); bounds.len()];
+                extract_guard_bounds(&cond_conj, &mut then_gb);
+                Some(then_gb.as_slice())
+            };
+            let t_ub = eval_expr_upper_bound(then_br, bounds, then_gb_ref, orig_mask)?;
+            let e_ub = eval_expr_upper_bound(else_br, bounds, guard_bounds, orig_mask)?;
+            Some(t_ub.max(e_ub))
+        }
+        FlatExpr::Binary { op, lhs, rhs, .. } => match op {
+            FlatBinOp::Smod(_) => match rhs.as_ref() {
+                FlatExpr::BitVecConst { value: k, .. } if *k > 0 && *k <= orig_mask => Some(*k - 1),
+                _ => None,
+            },
+            FlatBinOp::Add => {
+                let a = eval_expr_upper_bound(lhs, bounds, guard_bounds, orig_mask)?;
+                let b = eval_expr_upper_bound(rhs, bounds, guard_bounds, orig_mask)?;
+                let sum = a.checked_add(b)?;
+                if sum <= orig_mask {
+                    Some(sum)
+                } else {
+                    None
+                }
+            }
+            FlatBinOp::Sub => match (lhs.as_ref(), rhs.as_ref()) {
+                (FlatExpr::Var(id), FlatExpr::BitVecConst { value: c, .. }) => {
+                    let lo = guard_bounds
+                        .and_then(|gb| gb.get(*id).map(|&(l, _)| l))
+                        .unwrap_or(0);
+                    if lo >= *c {
+                        let a = eval_expr_upper_bound(lhs, bounds, guard_bounds, orig_mask)?;
+                        Some(a.saturating_sub(*c))
+                    } else {
+                        None
+                    }
+                }
+                (FlatExpr::BitVecConst { value: k, .. }, rhs_e) => {
+                    let r_ub = eval_expr_upper_bound(rhs_e, bounds, guard_bounds, orig_mask)?;
+                    if r_ub <= *k && *k <= orig_mask {
+                        Some(*k)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            FlatBinOp::BitAnd => match (lhs.as_ref(), rhs.as_ref()) {
+                (_, FlatExpr::BitVecConst { value: m, .. })
+                | (FlatExpr::BitVecConst { value: m, .. }, _) => Some(*m),
+                _ => None,
+            },
+            FlatBinOp::BitOr => {
+                let a = eval_expr_upper_bound(lhs, bounds, guard_bounds, orig_mask)?;
+                let b = eval_expr_upper_bound(rhs, bounds, guard_bounds, orig_mask)?;
+                let m = a | b;
+                let bits = (64 - m.leading_zeros()).max(1);
+                let ub = width_mask(bits);
+                if ub <= orig_mask {
+                    Some(ub)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pack_var_slots(widths: &[u32]) -> (Vec<VarSlot>, usize, u32) {
+    let n = widths.len();
+    if n == 0 {
+        return (Vec::new(), 1, 0);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| widths[b].cmp(&widths[a]).then_with(|| a.cmp(&b)));
+
+    let mut slots = vec![
+        VarSlot {
+            word_idx: 0,
+            shift: 0,
+            width: 1,
+            mask: 1,
+            clear_mask: !1u64,
+        };
+        n
+    ];
+    let mut word_used: Vec<u32> = Vec::new();
+    let mut total_packed_bits: u32 = 0;
+
+    for &var_id in &order {
+        let width = widths[var_id].clamp(1, 64);
+        total_packed_bits += width;
+        let mut chosen_word = None;
+        for (wi, used) in word_used.iter_mut().enumerate() {
+            if *used + width <= 64 {
+                chosen_word = Some((wi, *used));
+                *used += width;
+                break;
+            }
+        }
+        let (word_idx, shift) = match chosen_word {
+            Some(pos) => pos,
+            None => {
+                let wi = word_used.len();
+                word_used.push(width);
+                (wi, 0)
+            }
+        };
+        let mask = width_mask(width);
+        let clear_mask = !(mask.wrapping_shl(shift));
+        slots[var_id] = VarSlot {
+            word_idx: word_idx as u16,
+            shift: shift as u8,
+            width: width as u8,
+            mask,
+            clear_mask,
+        };
+    }
+
+    (slots, word_used.len().max(1), total_packed_bits)
 }
 
 fn build_dispatch_table(

@@ -2028,3 +2028,86 @@ PROPERTY MonotonicProp
         }
     }
 }
+
+#[test]
+fn test_tight_bit_width_inference_and_soundness() {
+    // 1. Positive: EWD840 N=8 shrinks from 81 IR bits (tpos = 64b) -> 20 packed bits (1 u64 word)!
+    let (ewd_flat, _) = zorn::compile_files(
+        std::path::Path::new("benchmarks/specs/EWD840.tla"),
+        std::path::Path::new("benchmarks/specs/EWD840_N8.cfg"),
+        LowerOptions { int_width: 64 },
+    )
+    .expect("EWD840 N=8 should compile");
+    assert_eq!(ewd_flat.total_state_bits(), 81);
+    let ewd_eng = NativeEngine::new(&ewd_flat);
+    assert_eq!(ewd_eng.packed_bits(), 20);
+    assert_eq!(ewd_eng.num_words(), 1);
+
+    // 2. Positive: Guard-bounded counter & modulo clock tighten cleanly and match exact states.
+    let tla_bounded = r#"
+---- MODULE TightBounded ----
+EXTENDS Naturals
+VARIABLES c, hr
+Init == c = 0 /\ hr = 1
+Step ==
+    \/ (c < 7 /\ c' = c + 1 /\ hr' = (hr % 12) + 1)
+    \/ (c > 0 /\ c' = c - 1 /\ UNCHANGED hr)
+Next == Step
+Inv == c <= 7 /\ hr >= 1 /\ hr <= 12
+====
+"#;
+    let cfg_bounded = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let flat_b = compile_inline(tla_bounded, cfg_bounded, 64);
+    assert_eq!(flat_b.total_state_bits(), 128);
+    let eng_b = NativeEngine::new(&flat_b);
+    // c in 0..7 -> 3 bits, hr in 1..12 -> 4 bits => 7 packed bits in 1 word!
+    assert_eq!(eng_b.packed_bits(), 7);
+    assert_eq!(eng_b.num_words(), 1);
+    match eng_b.check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 8 * 12),
+        other => panic!("Expected ExhaustiveSafe(96), got {:?}", other),
+    }
+
+    // 3. Negative / Soundness: unguarded increment MUST NOT truncate to 1 bit;
+    // it must preserve full width and catch the real invariant violation!
+    let tla_unguarded = r#"
+---- MODULE UnguardedOverflow ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 5
+====
+"#;
+    let cfg_unguarded = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let flat_u = compile_inline(tla_unguarded, cfg_unguarded, 64);
+    let eng_u = NativeEngine::new(&flat_u);
+    assert_eq!(eng_u.packed_bits(), 64);
+    match eng_u.check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 6); // 0 -> 1 -> 2 -> 3 -> 4 -> 5
+        }
+        other => panic!("Expected unguarded increment to fail Inv, got {:?}", other),
+    }
+
+    // 4. Negative / Soundness: bank_transfer_64bit keeps full 64-bit widths (symbolic input).
+    let (bank_flat, _) = zorn::compile_files(
+        std::path::Path::new("examples/bank_transfer_64bit.tla"),
+        std::path::Path::new("examples/bank_transfer_64bit.cfg"),
+        LowerOptions { int_width: 64 },
+    )
+    .expect("bank_transfer_64bit should compile");
+    let bank_eng = NativeEngine::new(&bank_flat);
+    assert_eq!(bank_eng.packed_bits(), bank_flat.total_state_bits());
+}

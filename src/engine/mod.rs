@@ -1771,9 +1771,9 @@ impl<'a> NativeEngine<'a> {
                     }
                     ScalarType::UInt(_) => raw.to_string(),
                     ScalarType::SInt(w) => sign_extend(raw, *w as u8).to_string(),
-                    ScalarType::OptInt { width, sentinel } => {
-                        if raw == width_mask(*width) {
-                            format!("\"{}\"", sentinel)
+                    ScalarType::OptInt { .. } => {
+                        if let Some(s) = v.ty.opt_int_decode_sentinel(raw) {
+                            format!("\"{}\"", s)
                         } else {
                             raw.to_string()
                         }

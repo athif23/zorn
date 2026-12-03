@@ -2914,3 +2914,316 @@ INVARIANT NoBallot2
         other => panic!("Expected NoBallot2 failure, got {:?}", other),
     }
 }
+
+#[test]
+fn test_recordset_quantification_tuple_seq_and_subset_union_universe() {
+    // Tests: `\E c \in RecordSet`, `\A c \in RecordSet : P ~> Q`, `\A c \in RecordSet : WF_vars(...)`,
+    // fixed-arity Tuple variable & Seq of Tuples (`view[1]`), and `s \subseteq (H \cup I)`.
+    let tla = r#"
+---- MODULE Step4RecordSetAndTuples ----
+EXTENDS Naturals, Sequences
+CONSTANTS H, I
+VARIABLES active, s, hist
+
+Call == [k : {"a", "b"}, flag : BOOLEAN]
+Init ==
+    /\ active = {}
+    /\ s = {}
+    /\ hist = <<>>
+
+AddCall(c) ==
+    /\ ~(c \in active)
+    /\ active' = active \cup {c}
+    /\ s' = IF c.k = "a" THEN s \cup H ELSE s \cup I
+    /\ hist' = IF Len(hist) < 1 THEN Append(hist, <<s, s>>) ELSE hist
+
+ClearCall(c) ==
+    /\ c \in active
+    /\ active' = active \ {c}
+    /\ UNCHANGED <<s, hist>>
+
+Next == \E c \in Call : AddCall(c) \/ ClearCall(c)
+Spec == Init /\ [][Next]_<<active, s, hist>> /\ \A c \in Call : WF_<<active, s, hist>>(ClearCall(c))
+
+TypeOK ==
+    /\ active \subseteq Call
+    /\ s \subseteq (H \cup I)
+    /\ (Len(hist) > 0 => hist[1][1] \subseteq (H \cup I))
+
+AlwaysCleared == \A c \in Call : (c \in active) ~> ~(c \in active)
+NoIssuer == \A i \in I : ~(i \in s)
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    H = {h1}
+    I = {i1}
+SPECIFICATION Spec
+INVARIANT TypeOK
+PROPERTY AlwaysCleared
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => {
+            assert!(s.states_explored >= 16);
+        }
+        other => panic!(
+            "Expected Step4RecordSetAndTuples ExhaustiveSafe, got {:?}",
+            other
+        ),
+    }
+
+    let cfg_bug = "\
+CONSTANTS
+    H = {h1}
+    I = {i1}
+SPECIFICATION Spec
+INVARIANT TypeOK
+INVARIANT NoIssuer
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("Expected NoIssuer failure, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_seq_elem_inference_canonical_tail_and_sliding_window() {
+    // 1. Canonical Tail zeroing + Enum sequence element inference (`MCInnerFIFO` pattern).
+    // With M = {m1, m2} and Len(q) <= 2, distinct queues are:
+    //   len 0: 1, len 1: 2, len 2: 4 => exactly 7 states (stale tail slots would inflate this).
+    let fifo_tla = r#"
+---- MODULE CanonicalTail ----
+EXTENDS Naturals, Sequences
+CONSTANT M
+VARIABLES cur, q
+Init == cur \in M /\ q = <<>>
+Push == Len(q) < 2 /\ q' = Append(q, cur) /\ cur' \in M
+Pop  == q # <<>> /\ q' = Tail(q) /\ UNCHANGED cur
+Next == Push \/ Pop
+TypeOK == cur \in M /\ q \in Seq(M) /\ Len(q) <= 2
+NeverFull == Len(q) < 2
+====
+"#;
+    let fifo_cfg_safe = "\
+CONSTANTS M = {m1, m2}
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+";
+    let flat_fifo = compile_inline(fifo_tla, fifo_cfg_safe, 8);
+    match NativeEngine::new(&flat_fifo).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 14),
+        other => panic!("Expected CanonicalTail ExhaustiveSafe(14), got {:?}", other),
+    }
+
+    let fifo_cfg_bug = "\
+CONSTANTS M = {m1, m2}
+INIT Init
+NEXT Next
+INVARIANT NeverFull
+";
+    let flat_fifo_bug = compile_inline(fifo_tla, fifo_cfg_bug, 8);
+    match NativeEngine::new(&flat_fifo_bug).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 3);
+        }
+        other => panic!("Expected NeverFull failure, got {:?}", other),
+    }
+
+    // 2. Sliding-window `LET s == Append(hist, <<a, b>>) IN IF Len(s) > 2 THEN Tail(s) ELSE s`
+    // over tuple-of-BitSet elements (`StaleShrink` pattern).
+    let win_tla = r#"
+---- MODULE SlidingWindow ----
+EXTENDS Naturals, FiniteSets, Sequences
+CONSTANT Nodes
+VARIABLES step, active, hist
+Init == step = 0 /\ active = {} /\ hist = <<>>
+Tick ==
+    /\ step < 3
+    /\ step' = step + 1
+    /\ \E n \in Nodes :
+         /\ active' = active \cup {n}
+         /\ hist' = LET s == Append(hist, <<active, Nodes \ active>>)
+                    IN IF Len(s) > 2 THEN Tail(s) ELSE s
+Next == Tick
+TypeOK ==
+    /\ active \in SUBSET Nodes
+    /\ hist \in Seq((SUBSET Nodes) \X (SUBSET Nodes))
+    /\ Len(hist) <= 2
+LatestMatches ==
+    (step = 3) => (Cardinality(hist[2][1]) + Cardinality(hist[2][2]) = Cardinality(Nodes))
+LatestAlwaysEmpty ==
+    (step = 3) => (hist[2][1] = {})
+====
+"#;
+    let win_cfg_safe = "\
+CONSTANTS Nodes = {1, 2}
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+INVARIANT LatestMatches
+";
+    let flat_win = compile_inline(win_tla, win_cfg_safe, 8);
+    match NativeEngine::new(&flat_win).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert!(s.states_explored > 5),
+        other => panic!("Expected SlidingWindow ExhaustiveSafe, got {:?}", other),
+    }
+
+    let win_cfg_bug = "\
+CONSTANTS Nodes = {1, 2}
+INIT Init
+NEXT Next
+INVARIANT LatestAlwaysEmpty
+";
+    let flat_win_bug = compile_inline(win_tla, win_cfg_bug, 8);
+    match NativeEngine::new(&flat_win_bug).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property, ..
+        } => assert_eq!(violated_property, "INVARIANT"),
+        other => panic!("Expected LatestAlwaysEmpty failure, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_multi_sentinel_opt_int_recordset_bitset_and_enabled_guard() {
+    // Exercises:
+    //  1. Multi-sentinel OptInt (`Floor \cup Elev`) where `Floor = 1..3` overlaps enum index 3 ("e1")
+    //     because strings "A", "B", "C" occupy indices 0, 1, 2 — proves zero integer/enum collision!
+    //  2. RecordSet `SUBSET Floor` field inference + `SetMap` into `BitSet(Floor)`.
+    let tla = r#"
+---- MODULE MultiOptInt ----
+EXTENDS Integers
+CONSTANTS Elev, Person
+VARIABLES pstate, estate
+Floor == 1..3
+Label == {"A", "B", "C"}
+Init ==
+    /\ pstate \in [Person -> [loc : Floor, dest : Floor]]
+    /\ estate = [e \in Elev |-> [pressed |-> {}, tag |-> "A"]]
+Board(p, e) ==
+    /\ pstate[p].loc \in Floor
+    /\ pstate' = [pstate EXCEPT ![p] = [@ EXCEPT !.loc = e]]
+    /\ estate' = [estate EXCEPT ![e] = [@ EXCEPT !.pressed = @ \cup {pstate[q].dest : q \in {p}}]]
+Exit(p, e) ==
+    /\ pstate[p].loc = e
+    /\ pstate' = [pstate EXCEPT ![p] = [@ EXCEPT !.loc = pstate[p].dest]]
+    /\ estate' = [estate EXCEPT ![e] = [@ EXCEPT !.pressed = @ \ {pstate[p].dest}]]
+Next == \E p \in Person : \E e \in Elev : Board(p, e) \/ Exit(p, e)
+TypeOK ==
+    /\ pstate \in [Person -> [loc : Floor \cup Elev, dest : Floor]]
+    /\ estate \in [Elev -> [pressed : SUBSET Floor, tag : Label]]
+NoCollision ==
+    \A p \in Person : \A e \in Elev : (pstate[p].loc = e) => ~(pstate[p].loc \in Floor)
+NeverBoardsE2 ==
+    \A p \in Person : pstate[p].loc # "e2"
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    Elev = {e1, e2, e3}
+    Person = {p1}
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+INVARIANT NoCollision
+";
+    let flat_s = compile_inline(tla, cfg_safe, 16);
+    let btor = zorn::btor2::emit_btor2(&flat_s);
+    validate_btor2_structure(&btor.text);
+    match NativeEngine::new(&flat_s).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert!(s.states_explored >= 18),
+        other => panic!("Expected MultiOptInt ExhaustiveSafe, got {:?}", other),
+    }
+
+    // Negative: boarding an elevator must still be caught cleanly.
+    let cfg_bug = "\
+CONSTANTS
+    Elev = {e1, e2, e3}
+    Person = {p1}
+INIT Init
+NEXT Next
+INVARIANT NeverBoardsE2
+";
+    let flat_b = compile_inline(tla, cfg_bug, 16);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("Expected NeverBoardsE2 failure, got {:?}", other),
+    }
+
+    // ENABLED over an action with a dynamic symbolic existential range must fail closed
+    // cleanly rather than leaking dangling FlatInput IDs into BTOR2.
+    let dyn_enabled_tla = r#"
+---- MODULE DynEnabled ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 5
+Next == \E d \in (x + 1)..(y - 1) : x' = d /\ UNCHANGED y
+Inv == (~ENABLED Next) => x >= 4
+====
+"#;
+    let dyn_enabled_cfg = "\
+INIT Init
+NEXT Next
+INVARIANT Inv
+";
+    let module = zorn::frontend::parse_module(dyn_enabled_tla).expect("parse DynEnabled");
+    let cfg = zorn::frontend::parse_config(dyn_enabled_cfg).expect("parse DynEnabled cfg");
+    let res = zorn::ir::lower_to_flat_ir(&module, &cfg, LowerOptions { int_width: 8 });
+    assert!(
+        res.is_err(),
+        "ENABLED over dynamic symbolic existential input must fail closed, got Ok"
+    );
+}

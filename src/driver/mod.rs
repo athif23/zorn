@@ -169,14 +169,9 @@ fn decode_bits(bits: &str, ty: &ScalarType) -> String {
             };
             signed.to_string()
         }
-        ScalarType::OptInt { width, sentinel } => {
-            let sent_code = if *width >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << *width) - 1
-            };
-            if val == sent_code {
-                format!("\"{}\"", sentinel)
+        ScalarType::OptInt { .. } => {
+            if let Some(s) = ty.opt_int_decode_sentinel(val) {
+                format!("\"{}\"", s)
             } else {
                 val.to_string()
             }

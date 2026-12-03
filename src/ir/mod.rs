@@ -10,10 +10,10 @@ pub enum ScalarType {
     UInt(u32),
     /// Two's-complement signed integer of `width` bits (supports `-1` sentinels natively).
     SInt(u32),
-    /// Unsigned integer with a reserved all-ones sentinel value (e.g. `Int \cup {None}`).
+    /// Unsigned integer with reserved high-end sentinel values (`mask - idx`, e.g. `Int \cup {None}` or `Floor \cup Elevator`).
     OptInt {
         width: u32,
-        sentinel: String,
+        sentinels: Vec<String>,
     },
     Enum(Vec<String>),
     /// Finite bitmask set over a fixed ordered universe (e.g. `Targets = {"1", "2"}`).
@@ -55,6 +55,43 @@ impl ScalarType {
     pub fn enum_index(&self, s: &str) -> Option<u64> {
         match self {
             ScalarType::Enum(variants) => variants.iter().position(|v| v == s).map(|i| i as u64),
+            _ => None,
+        }
+    }
+
+    pub fn opt_int_code(width: u32, idx: usize) -> u64 {
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        mask - (idx as u64)
+    }
+
+    pub fn opt_int_sentinel_code(&self, s: &str) -> Option<u64> {
+        match self {
+            ScalarType::OptInt { width, sentinels } => sentinels
+                .iter()
+                .position(|v| v == s)
+                .map(|i| Self::opt_int_code(*width, i)),
+            _ => None,
+        }
+    }
+
+    pub fn opt_int_decode_sentinel(&self, val: u64) -> Option<&str> {
+        match self {
+            ScalarType::OptInt { width, sentinels } => {
+                let mask = if *width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << *width) - 1
+                };
+                if val <= mask && (mask - val) < (sentinels.len() as u64) {
+                    sentinels.get((mask - val) as usize).map(|s| s.as_str())
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }

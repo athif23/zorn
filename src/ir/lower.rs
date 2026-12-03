@@ -1235,15 +1235,23 @@ impl<'a> Lowerer<'a> {
                 self.collect_leads_to_obligations(rhs, env, out)
             }
             Expr::Forall { var, domain, body } => {
-                if let Expr::Ident(dname) = domain.as_ref() {
-                    if let Some(elems) = self.finite_sets.get(dname).cloned() {
-                        for elem in elems {
-                            let mut child_env = env.clone();
-                            child_env.insert(var.clone(), EnvVal::ModelElem(elem));
-                            self.collect_leads_to_obligations(body, &child_env, out)?;
-                        }
-                        return Ok(());
+                if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
+                    for elem in elems {
+                        let mut child_env = env.clone();
+                        child_env.insert(var.clone(), EnvVal::ModelElem(elem));
+                        self.collect_leads_to_obligations(body, &child_env, out)?;
                     }
+                    return Ok(());
+                }
+                if let Ok(Some(entries)) =
+                    self.try_resolve_record_set_view(domain, env, None, false)
+                {
+                    for entry in entries {
+                        let mut child_env = env.clone();
+                        child_env.insert(var.clone(), EnvVal::StaticRecord(entry.fields));
+                        self.collect_leads_to_obligations(body, &child_env, out)?;
+                    }
+                    return Ok(());
                 }
                 Err(format!(
                     "Unsupported domain {:?} in quantified liveness property",
@@ -1297,6 +1305,16 @@ impl<'a> Lowerer<'a> {
                     for elem in elems {
                         let mut child_env = env.clone();
                         child_env.insert(var.clone(), EnvVal::ModelElem(elem));
+                        self.lower_fairness_expr(body, &child_env, wf_out, sf_out)?;
+                    }
+                    return Ok(());
+                }
+                if let Ok(Some(entries)) =
+                    self.try_resolve_record_set_view(domain, env, None, false)
+                {
+                    for entry in entries {
+                        let mut child_env = env.clone();
+                        child_env.insert(var.clone(), EnvVal::StaticRecord(entry.fields));
                         self.lower_fairness_expr(body, &child_env, wf_out, sf_out)?;
                     }
                     return Ok(());
@@ -1533,6 +1551,17 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(VarLayout::Record(field_slots))
             }
+            Expr::Tuple(elems) if !elems.is_empty() => {
+                let mut field_slots = BTreeMap::new();
+                for (idx, e) in elems.iter().enumerate() {
+                    let fname = (idx + 1).to_string();
+                    let disp = format!("{}[{}]", display_prefix, fname);
+                    let btor = format!("{}__{}", btor_prefix, fname);
+                    let sub = self.allocate_layout(&fname, &disp, &btor, e, env)?;
+                    field_slots.insert(fname, sub);
+                }
+                Ok(VarLayout::Record(field_slots))
+            }
             Expr::Tuple(elems) if elems.is_empty() => {
                 // Bounded sequence initialized to `<<>>`: infer max_len and element shape from module.
                 let max_len = self.infer_seq_max_len(var_key);
@@ -1642,6 +1671,17 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(VarLayout::Record(map))
             }
+            Expr::Tuple(elems) if !elems.is_empty() => {
+                let mut map = BTreeMap::new();
+                for (idx, e) in elems.iter().enumerate() {
+                    let fname = (idx + 1).to_string();
+                    let disp = format!("{}[{}]", display_prefix, fname);
+                    let btor = format!("{}__{}", btor_prefix, fname);
+                    let sub = self.allocate_seq_elem_layout(&disp, &btor, e)?;
+                    map.insert(fname, sub);
+                }
+                Ok(VarLayout::Record(map))
+            }
             Expr::Bool(_) => {
                 let id = self.vars.len();
                 self.vars.push(FlatVar {
@@ -1669,17 +1709,35 @@ impl<'a> Lowerer<'a> {
                 Ok(VarLayout::Scalar(id))
             }
             _ => {
-                // Default scalar field (e.g. `ver`, `0`) -> UInt(int_width) initialized to 0.
-                let id = self.vars.len();
-                let z = FlatExpr::BitVecConst {
-                    value: 0,
-                    width: self.opts.int_width,
+                // Infer scalar element type from referenced state variable / set expression / inferred type
+                // (e.g. `Append(q, in.val)` -> Enum, `Append(snapshots, <<holds, Announcers>>)` -> BitSet).
+                let empty_env = BTreeMap::new();
+                let ty = if let Some(VarLayout::Scalar(src_id)) =
+                    self.resolve_static_layout(resolved, &empty_env)
+                {
+                    self.vars[src_id].ty.clone()
+                } else if let Some(set_ty) = self.infer_set_expr_type(resolved, &empty_env) {
+                    set_ty
+                } else if let Some(inferred) = extract_set_var_name(resolved)
+                    .and_then(|k| self.inferred_set_types.get(&k).cloned())
+                {
+                    inferred
+                } else {
+                    ScalarType::UInt(self.opts.int_width)
                 };
+                let z = match &ty {
+                    ScalarType::Bool => FlatExpr::BoolConst(false),
+                    _ => FlatExpr::BitVecConst {
+                        value: 0,
+                        width: ty.bit_width(),
+                    },
+                };
+                let id = self.vars.len();
                 self.vars.push(FlatVar {
                     id,
                     display_name: display_prefix.to_string(),
                     btor_symbol: btor_prefix.to_string(),
-                    ty: ScalarType::UInt(self.opts.int_width),
+                    ty,
                     init: z.clone(),
                     init_choices: vec![z],
                 });
@@ -1859,6 +1917,17 @@ impl<'a> Lowerer<'a> {
                 let choices: Vec<FlatExpr> = (l..=h)
                     .map(|v| FlatExpr::BitVecConst { value: v, width: w })
                     .collect();
+                if let Some(ScalarType::OptInt { sentinels, .. }) =
+                    self.inferred_set_types.get(var_key)
+                {
+                    return Ok((
+                        ScalarType::OptInt {
+                            width: w,
+                            sentinels: sentinels.clone(),
+                        },
+                        choices,
+                    ));
+                }
                 Ok((ScalarType::UInt(w), choices))
             }
             other => {
@@ -1880,26 +1949,46 @@ impl<'a> Lowerer<'a> {
                                 .collect();
                             let ty = if any_neg {
                                 ScalarType::SInt(w)
+                            } else if let Some(ScalarType::OptInt { sentinels, .. }) =
+                                self.inferred_set_types.get(var_key)
+                            {
+                                ScalarType::OptInt {
+                                    width: w,
+                                    sentinels: sentinels.clone(),
+                                }
                             } else {
                                 ScalarType::UInt(w)
                             };
                             return Ok((ty, choices));
                         }
-                        // OptInt: non-negative integers plus exactly one non-numeric sentinel (e.g. (0..3) \cup {None}).
-                        let non_nums: Vec<&String> =
-                            elems.iter().filter(|e| e.parse::<u64>().is_err()).collect();
-                        if non_nums.len() == 1 && elems.len() >= 2 {
+                        // OptInt: non-negative integers plus 1+ non-numeric sentinels (e.g. (0..3) \cup {None} or Floor \cup Elevator).
+                        let non_nums: Vec<String> = elems
+                            .iter()
+                            .filter(|e| e.parse::<u64>().is_err())
+                            .cloned()
+                            .collect();
+                        let has_nums = elems.len() > non_nums.len();
+                        if !non_nums.is_empty() && has_nums {
                             let w = self.opts.int_width;
-                            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-                            let sentinel = non_nums[0].clone();
                             let choices: Vec<FlatExpr> = elems
                                 .iter()
                                 .map(|e| {
-                                    let v = e.parse::<u64>().unwrap_or(mask);
+                                    let v = if let Ok(n) = e.parse::<u64>() {
+                                        n
+                                    } else {
+                                        let idx = non_nums.iter().position(|s| s == e).unwrap_or(0);
+                                        ScalarType::opt_int_code(w, idx)
+                                    };
                                     FlatExpr::BitVecConst { value: v, width: w }
                                 })
                                 .collect();
-                            return Ok((ScalarType::OptInt { width: w, sentinel }, choices));
+                            return Ok((
+                                ScalarType::OptInt {
+                                    width: w,
+                                    sentinels: non_nums,
+                                },
+                                choices,
+                            ));
                         }
                         let w = self.enum_ty.bit_width();
                         let mut choices = Vec::with_capacity(elems.len());
@@ -1964,13 +2053,25 @@ impl<'a> Lowerer<'a> {
         }
         match expr {
             Expr::Bool(b) => Ok((ScalarType::Bool, FlatExpr::BoolConst(*b))),
-            Expr::Int(v) => Ok((
-                ScalarType::UInt(self.opts.int_width),
-                FlatExpr::BitVecConst {
-                    value: *v,
-                    width: self.opts.int_width,
-                },
-            )),
+            Expr::Int(v) => {
+                let ty = if let Some(ScalarType::OptInt { sentinels, .. }) =
+                    self.inferred_set_types.get(var_key)
+                {
+                    ScalarType::OptInt {
+                        width: self.opts.int_width,
+                        sentinels: sentinels.clone(),
+                    }
+                } else {
+                    ScalarType::UInt(self.opts.int_width)
+                };
+                Ok((
+                    ty,
+                    FlatExpr::BitVecConst {
+                        value: *v,
+                        width: self.opts.int_width,
+                    },
+                ))
+            }
             Expr::Unary {
                 op: UnOp::Neg,
                 expr: inner,
@@ -1991,8 +2092,18 @@ impl<'a> Lowerer<'a> {
                 let ConstValue::Int(v) = self.constants.get(name).unwrap() else {
                     unreachable!()
                 };
+                let ty = if let Some(ScalarType::OptInt { sentinels, .. }) =
+                    self.inferred_set_types.get(var_key)
+                {
+                    ScalarType::OptInt {
+                        width: self.opts.int_width,
+                        sentinels: sentinels.clone(),
+                    }
+                } else {
+                    ScalarType::UInt(self.opts.int_width)
+                };
                 Ok((
-                    ScalarType::UInt(self.opts.int_width),
+                    ty,
                     FlatExpr::BitVecConst {
                         value: *v,
                         width: self.opts.int_width,
@@ -2027,21 +2138,26 @@ impl<'a> Lowerer<'a> {
                 let ConstValue::ModelValue(s) = self.constants.get(name).unwrap() else {
                     unreachable!()
                 };
-                if let Some(ScalarType::OptInt { width, .. }) = self.inferred_set_types.get(var_key)
+                if let Some(ScalarType::OptInt { sentinels, .. }) =
+                    self.inferred_set_types.get(var_key)
                 {
-                    let mask = if *width >= 64 {
-                        u64::MAX
+                    let w = self.opts.int_width;
+                    let mut sents = sentinels.clone();
+                    let idx = if let Some(i) = sents.iter().position(|x| x == s) {
+                        i
                     } else {
-                        (1u64 << *width) - 1
+                        sents.push(s.clone());
+                        sents.len() - 1
                     };
+                    let code = ScalarType::opt_int_code(w, idx);
                     return Ok((
                         ScalarType::OptInt {
-                            width: *width,
-                            sentinel: s.clone(),
+                            width: w,
+                            sentinels: sents,
                         },
                         FlatExpr::BitVecConst {
-                            value: mask,
-                            width: *width,
+                            value: code,
+                            width: w,
                         },
                     ));
                 }
@@ -2056,21 +2172,26 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             Expr::Str(s) => {
-                if let Some(ScalarType::OptInt { width, .. }) = self.inferred_set_types.get(var_key)
+                if let Some(ScalarType::OptInt { sentinels, .. }) =
+                    self.inferred_set_types.get(var_key)
                 {
-                    let mask = if *width >= 64 {
-                        u64::MAX
+                    let w = self.opts.int_width;
+                    let mut sents = sentinels.clone();
+                    let idx = if let Some(i) = sents.iter().position(|x| x == s) {
+                        i
                     } else {
-                        (1u64 << *width) - 1
+                        sents.push(s.clone());
+                        sents.len() - 1
                     };
+                    let code = ScalarType::opt_int_code(w, idx);
                     return Ok((
                         ScalarType::OptInt {
-                            width: *width,
-                            sentinel: s.clone(),
+                            width: w,
+                            sentinels: sents,
                         },
                         FlatExpr::BitVecConst {
-                            value: mask,
-                            width: *width,
+                            value: code,
+                            width: w,
                         },
                     ));
                 }
@@ -2099,22 +2220,38 @@ impl<'a> Lowerer<'a> {
                 Ok((ty, FlatExpr::BitVecConst { value: 0, width }))
             }
             other => {
-                if let Some(elems) = self.try_expand_static_set(other) {
-                    if !elems.is_empty() && elems.len() <= 64 {
-                        let ty = ScalarType::BitSet(elems.clone());
-                        let width = ty.bit_width();
-                        let full_mask = if elems.len() >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << elems.len()) - 1
-                        };
-                        return Ok((
-                            ty,
-                            FlatExpr::BitVecConst {
-                                value: full_mask,
-                                width,
-                            },
-                        ));
+                if let Some(elems) = self.try_expand_static_set_with_env(other, env) {
+                    if elems.len() <= 64 {
+                        if let Some(ScalarType::BitSet(univ)) = self.inferred_set_types.get(var_key)
+                        {
+                            if elems.iter().all(|e| univ.contains(e)) {
+                                let ty = ScalarType::BitSet(univ.clone());
+                                let width = ty.bit_width();
+                                let mut mask = 0u64;
+                                for e in &elems {
+                                    if let Some(idx) = univ.iter().position(|u| u == e) {
+                                        mask |= 1u64 << idx;
+                                    }
+                                }
+                                return Ok((ty, FlatExpr::BitVecConst { value: mask, width }));
+                            }
+                        }
+                        if !elems.is_empty() {
+                            let ty = ScalarType::BitSet(elems.clone());
+                            let width = ty.bit_width();
+                            let full_mask = if elems.len() >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << elems.len()) - 1
+                            };
+                            return Ok((
+                                ty,
+                                FlatExpr::BitVecConst {
+                                    value: full_mask,
+                                    width,
+                                },
+                            ));
+                        }
                     }
                 }
                 if let Ok(fe) = self.lower_value_expr(other, env, None, false) {
@@ -2171,18 +2308,11 @@ impl<'a> Lowerer<'a> {
                 })
             }
             EnvVal::StrVal(s) | EnvVal::ModelElem(s) => {
-                if let Some(ScalarType::OptInt { width, sentinel }) = set_hint {
-                    if sentinel == s {
-                        let mask = if *width >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << *width) - 1
-                        };
-                        return Ok(FlatExpr::BitVecConst {
-                            value: mask,
-                            width: *width,
-                        });
-                    }
+                if let Some(code) = set_hint.and_then(|t| t.opt_int_sentinel_code(s)) {
+                    return Ok(FlatExpr::BitVecConst {
+                        value: code,
+                        width: set_hint.unwrap().bit_width(),
+                    });
                 }
                 if let Ok(n) = s.parse::<i64>() {
                     let w = self.opts.int_width;
@@ -2671,6 +2801,59 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(None)
             }
+            Expr::RecordSet(fields) => {
+                let mut axis_vals: Vec<(String, Vec<EnvVal>)> = Vec::with_capacity(fields.len());
+                let mut total = 1usize;
+                for (fname, fset) in fields {
+                    let vals: Vec<EnvVal> = if matches!(fset, Expr::Ident(n) if n == "BOOLEAN") {
+                        vec![EnvVal::BoolVal(false), EnvVal::BoolVal(true)]
+                    } else if let Some(elems) = self.try_expand_static_set_with_env(fset, env) {
+                        elems
+                            .into_iter()
+                            .map(|s| {
+                                if let Ok(n) = s.parse::<u64>() {
+                                    EnvVal::IntVal(n)
+                                } else if self.enum_ty.enum_index(&s).is_some() {
+                                    EnvVal::StrVal(s)
+                                } else {
+                                    EnvVal::ModelElem(s)
+                                }
+                            })
+                            .collect()
+                    } else {
+                        return Ok(None);
+                    };
+                    if vals.is_empty() {
+                        return Ok(Some(Vec::new()));
+                    }
+                    total = total.saturating_mul(vals.len());
+                    if total > 128 {
+                        return Ok(None);
+                    }
+                    axis_vals.push((fname.clone(), vals));
+                }
+                let mut records: Vec<BTreeMap<String, EnvVal>> = vec![BTreeMap::new()];
+                for (fname, vals) in axis_vals {
+                    let mut next = Vec::with_capacity(records.len() * vals.len());
+                    for rec in &records {
+                        for v in &vals {
+                            let mut r = rec.clone();
+                            r.insert(fname.clone(), v.clone());
+                            next.push(r);
+                        }
+                    }
+                    records = next;
+                }
+                Ok(Some(
+                    records
+                        .into_iter()
+                        .map(|fields| RecordSetEntry {
+                            guard: FlatExpr::BoolConst(true),
+                            fields,
+                        })
+                        .collect(),
+                ))
+            }
             Expr::SetFilter { var, domain, pred } => {
                 let Some(entries) =
                     self.try_resolve_record_set_view(domain, env, at_val, allow_next)?
@@ -2733,7 +2916,14 @@ impl<'a> Lowerer<'a> {
                         .iter()
                         .map(|(k, v)| {
                             let e = match v {
-                                EnvVal::StrVal(s) | EnvVal::ModelElem(s) => Expr::Str(s.clone()),
+                                EnvVal::StrVal(s) => Expr::Str(s.clone()),
+                                EnvVal::ModelElem(s) => {
+                                    if let Ok(n) = s.parse::<u64>() {
+                                        Expr::Int(n)
+                                    } else {
+                                        Expr::Str(s.clone())
+                                    }
+                                }
                                 EnvVal::BoolVal(b) => Expr::Bool(*b),
                                 EnvVal::IntVal(n) => Expr::Int(*n),
                                 EnvVal::SignedIntVal(n) => {
@@ -3135,6 +3325,11 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 }
             }
+            Expr::If {
+                then_br, else_br, ..
+            } => self
+                .resolve_static_layout(then_br, env)
+                .or_else(|| self.resolve_static_layout(else_br, env)),
             Expr::Call { name, args } if name == "Head" && args.len() == 1 => {
                 if let Some(VarLayout::Seq { elems, .. }) =
                     self.resolve_static_layout(&args[0], env)
@@ -3143,6 +3338,18 @@ impl<'a> Lowerer<'a> {
                 } else {
                     None
                 }
+            }
+            Expr::Call { name, args } => {
+                if let Some(def) = self.defs.get(name) {
+                    if def.params.len() == args.len() {
+                        let mut child_env = env.clone();
+                        for (p, a) in def.params.iter().zip(args.iter()) {
+                            child_env.insert(p.clone(), EnvVal::Expr(a.clone()));
+                        }
+                        return self.resolve_static_layout(&def.body, &child_env);
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -4251,14 +4458,89 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 if name == "Tail" && args.len() == 1 {
-                    if let VarLayout::Seq { max_len, .. } = template {
+                    if let VarLayout::Seq { max_len, elems, .. } = template {
+                        let iw = self.opts.int_width;
+                        // Unwrap local LET alias (e.g. `LET s == Append(seq, x) IN Tail(s)`) so
+                        // `Tail(Append(seq, elem))` preserves `elem` at full `max_len` capacity.
+                        let unwrapped_arg = match &args[0] {
+                            Expr::Ident(n) => match env.get(n) {
+                                Some(EnvVal::LocalOp(d)) if d.params.is_empty() => &d.body,
+                                Some(EnvVal::Expr(e)) => e,
+                                _ => &args[0],
+                            },
+                            other => other,
+                        };
+                        if let Expr::Call {
+                            name: inner_name,
+                            args: inner_args,
+                        } = unwrapped_arg
+                        {
+                            if inner_name == "Append" && inner_args.len() == 2 {
+                                let base = self.lower_layout_expr(
+                                    &inner_args[0],
+                                    template,
+                                    env,
+                                    allow_next,
+                                )?;
+                                let new_elem = self.lower_layout_expr(
+                                    &inner_args[1],
+                                    &elems[0],
+                                    env,
+                                    allow_next,
+                                )?;
+                                if let LayoutVal::Seq {
+                                    len: old_len,
+                                    elems: old_elems,
+                                } = base
+                                {
+                                    let mut next_elems = Vec::with_capacity(*max_len);
+                                    for (i, elem_layout) in elems.iter().enumerate().take(*max_len)
+                                    {
+                                        let zero_i = zero_layout_val(elem_layout, &self.vars);
+                                        let is_appended = FlatExpr::Binary {
+                                            op: FlatBinOp::Eq,
+                                            lhs: Box::new(old_len.clone()),
+                                            rhs: Box::new(FlatExpr::BitVecConst {
+                                                value: (i + 1) as u64,
+                                                width: iw,
+                                            }),
+                                            width: 1,
+                                        };
+                                        let shifted_or_zero = if let Some(next_old) =
+                                            old_elems.get(i + 1)
+                                        {
+                                            let keep_shifted = FlatExpr::Binary {
+                                                op: FlatBinOp::Ugt,
+                                                lhs: Box::new(old_len.clone()),
+                                                rhs: Box::new(FlatExpr::BitVecConst {
+                                                    value: (i + 1) as u64,
+                                                    width: iw,
+                                                }),
+                                                width: 1,
+                                            };
+                                            self.layout_val_ite(&keep_shifted, next_old, &zero_i)
+                                        } else {
+                                            zero_i
+                                        };
+                                        next_elems.push(self.layout_val_ite(
+                                            &is_appended,
+                                            &new_elem,
+                                            &shifted_or_zero,
+                                        ));
+                                    }
+                                    return Ok(LayoutVal::Seq {
+                                        len: old_len,
+                                        elems: next_elems,
+                                    });
+                                }
+                            }
+                        }
                         let base = self.lower_layout_expr(&args[0], template, env, allow_next)?;
                         if let LayoutVal::Seq {
                             len: old_len,
                             elems: old_elems,
                         } = base
                         {
-                            let iw = self.opts.int_width;
                             let next_len = FlatExpr::Binary {
                                 op: FlatBinOp::Sub,
                                 lhs: Box::new(old_len),
@@ -4269,9 +4551,23 @@ impl<'a> Lowerer<'a> {
                                 width: iw,
                             };
                             let mut next_elems = Vec::with_capacity(*max_len);
-                            for i in 0..*max_len {
-                                let src = old_elems.get(i + 1).unwrap_or(&old_elems[i]);
-                                next_elems.push(src.clone());
+                            for (i, elem_layout) in elems.iter().enumerate().take(*max_len) {
+                                let zero_i = zero_layout_val(elem_layout, &self.vars);
+                                if let Some(next_old) = old_elems.get(i + 1) {
+                                    let in_bounds = FlatExpr::Binary {
+                                        op: FlatBinOp::Ult,
+                                        lhs: Box::new(FlatExpr::BitVecConst {
+                                            value: i as u64,
+                                            width: iw,
+                                        }),
+                                        rhs: Box::new(next_len.clone()),
+                                        width: 1,
+                                    };
+                                    next_elems
+                                        .push(self.layout_val_ite(&in_bounds, next_old, &zero_i));
+                                } else {
+                                    next_elems.push(zero_i);
+                                }
                             }
                             return Ok(LayoutVal::Seq {
                                 len: next_len,
@@ -4334,6 +4630,41 @@ impl<'a> Lowerer<'a> {
                         .ok_or_else(|| format!("Unexpected record field '{}'", fname))?;
                     let sub_v = self.lower_layout_expr(fexpr, sub_t, env, allow_next)?;
                     out.insert(fname.clone(), sub_v);
+                }
+                Ok(LayoutVal::Record(out))
+            }
+
+            Expr::Tuple(elems) if elems.is_empty() => {
+                if let VarLayout::Seq { elems: lelems, .. } = template {
+                    let iw = self.opts.int_width;
+                    let zero_elems: Vec<LayoutVal> = lelems
+                        .iter()
+                        .map(|l| zero_layout_val(l, &self.vars))
+                        .collect();
+                    return Ok(LayoutVal::Seq {
+                        len: FlatExpr::BitVecConst {
+                            value: 0,
+                            width: iw,
+                        },
+                        elems: zero_elems,
+                    });
+                }
+                Err("Empty tuple literal used for non-sequence layout".to_string())
+            }
+
+            Expr::Tuple(elems) if !elems.is_empty() => {
+                let lfields = match template {
+                    VarLayout::Record(f) => f,
+                    _ => return Err("Tuple literal used for non-tuple/record layout".to_string()),
+                };
+                let mut out = BTreeMap::new();
+                for (idx, e) in elems.iter().enumerate() {
+                    let fname = (idx + 1).to_string();
+                    let sub_t = lfields
+                        .get(&fname)
+                        .ok_or_else(|| format!("Unexpected tuple index '{}'", fname))?;
+                    let sub_v = self.lower_layout_expr(e, sub_t, env, allow_next)?;
+                    out.insert(fname, sub_v);
                 }
                 Ok(LayoutVal::Record(out))
             }
@@ -4427,6 +4758,22 @@ impl<'a> Lowerer<'a> {
         allow_next: bool,
     ) -> Result<LayoutVal, String> {
         match parent {
+            LayoutVal::Record(fields) => {
+                if let Some(elem) = self.try_resolve_static_elem(arg, env) {
+                    if let Some(v) = fields.get(&elem) {
+                        return Ok(v.clone());
+                    }
+                }
+                if let Ok(FlatExpr::BitVecConst { value: idx, .. }) =
+                    self.lower_value_expr(arg, env, None, allow_next)
+                {
+                    let key = idx.to_string();
+                    if let Some(v) = fields.get(&key) {
+                        return Ok(v.clone());
+                    }
+                }
+                Err(format!("Tuple/record index {:?} not found", arg))
+            }
             LayoutVal::Map { domain, slots } => {
                 if let Some(elem) = self.try_resolve_static_elem(arg, env) {
                     return slots
@@ -4943,6 +5290,12 @@ impl<'a> Lowerer<'a> {
                 width: self.opts.int_width,
             }),
             Expr::Str(s) => {
+                if let Some(code) = set_hint.and_then(|t| t.opt_int_sentinel_code(s)) {
+                    return Ok(FlatExpr::BitVecConst {
+                        value: code,
+                        width: set_hint.unwrap().bit_width(),
+                    });
+                }
                 let idx = self
                     .enum_ty
                     .enum_index(s)
@@ -5144,6 +5497,7 @@ impl<'a> Lowerer<'a> {
             Expr::SetMap { body, binders } => {
                 let target_ty = match set_hint {
                     Some(ty @ ScalarType::PairBitSet { .. }) => ty.clone(),
+                    Some(ty @ ScalarType::BitSet(_)) => ty.clone(),
                     Some(ScalarType::IntBitSet(bw)) => ScalarType::IntBitSet(*bw),
                     _ => ScalarType::IntBitSet(64),
                 };
@@ -5180,6 +5534,12 @@ impl<'a> Lowerer<'a> {
                     return match bound {
                         EnvVal::SymInput(id) => Ok(FlatExpr::Input(*id)),
                         EnvVal::StrVal(s) => {
+                            if let Some(code) = set_hint.and_then(|t| t.opt_int_sentinel_code(s)) {
+                                return Ok(FlatExpr::BitVecConst {
+                                    value: code,
+                                    width: set_hint.unwrap().bit_width(),
+                                });
+                            }
                             let idx = self.enum_ty.enum_index(s).unwrap();
                             Ok(FlatExpr::BitVecConst {
                                 value: idx,
@@ -5200,6 +5560,12 @@ impl<'a> Lowerer<'a> {
                             })
                         }
                         EnvVal::ModelElem(e) => {
+                            if let Some(code) = set_hint.and_then(|t| t.opt_int_sentinel_code(e)) {
+                                return Ok(FlatExpr::BitVecConst {
+                                    value: code,
+                                    width: set_hint.unwrap().bit_width(),
+                                });
+                            }
                             if let Ok(n) = e.parse::<u64>() {
                                 Ok(FlatExpr::BitVecConst {
                                     value: n,
@@ -5262,18 +5628,11 @@ impl<'a> Lowerer<'a> {
                         }
                         ConstValue::Bool(b) => Ok(FlatExpr::BoolConst(*b)),
                         ConstValue::ModelValue(s) => {
-                            if let Some(ScalarType::OptInt { width, sentinel }) = set_hint {
-                                if sentinel == s {
-                                    let mask = if *width >= 64 {
-                                        u64::MAX
-                                    } else {
-                                        (1u64 << *width) - 1
-                                    };
-                                    return Ok(FlatExpr::BitVecConst {
-                                        value: mask,
-                                        width: *width,
-                                    });
-                                }
+                            if let Some(code) = set_hint.and_then(|t| t.opt_int_sentinel_code(s)) {
+                                return Ok(FlatExpr::BitVecConst {
+                                    value: code,
+                                    width: set_hint.unwrap().bit_width(),
+                                });
                             }
                             let idx = self
                                 .enum_ty
@@ -5576,23 +5935,7 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     }
-                    if let Some(VarLayout::Seq { len_var, .. }) =
-                        self.resolve_static_layout(&args[0], env)
-                    {
-                        let is_primed = matches!(&args[0], Expr::Prime(_));
-                        return Ok(if is_primed && allow_next {
-                            FlatExpr::NextVar(len_var)
-                        } else {
-                            FlatExpr::Var(len_var)
-                        });
-                    }
-                    if let Expr::Tuple(elems) = &args[0] {
-                        return Ok(FlatExpr::BitVecConst {
-                            value: elems.len() as u64,
-                            width: self.opts.int_width,
-                        });
-                    }
-                    return Err(format!("Len() argument {:?} is not a sequence", args[0]));
+                    return self.lower_seq_len(&args[0], env, at_val, allow_next);
                 }
                 if name == "Head" && args.len() == 1 {
                     if let Some(parent_layout) = self.resolve_static_layout(&args[0], env) {
@@ -6194,9 +6537,110 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
-                let elems = self
-                    .try_expand_static_set_with_env(domain, env)
-                    .ok_or_else(|| format!("Unsupported CHOOSE domain {:?}", domain))?;
+                let Some(elems) = self.try_expand_static_set_with_env(domain, env) else {
+                    if let Some(set_ty) = self.infer_set_expr_type(domain, env) {
+                        let dom_mask = self.lower_value_expr_with_hint(
+                            domain,
+                            env,
+                            at_val,
+                            allow_next,
+                            Some(&set_ty),
+                        )?;
+                        let dw = dom_mask.width(&self.vars, &self.inputs);
+                        match set_ty {
+                            ScalarType::BitSet(univ) if !univ.is_empty() => {
+                                let last_e = univ.last().unwrap();
+                                let mut last_env = env.clone();
+                                last_env.insert(var.clone(), EnvVal::ModelElem(last_e.clone()));
+                                let mut acc = self.lower_value_expr(
+                                    &Expr::Ident(var.clone()),
+                                    &last_env,
+                                    at_val,
+                                    allow_next,
+                                )?;
+                                let vw = acc.width(&self.vars, &self.inputs);
+                                for (i, elem) in univ[..univ.len() - 1].iter().enumerate().rev() {
+                                    let in_dom = FlatExpr::Binary {
+                                        op: FlatBinOp::Neq,
+                                        lhs: Box::new(FlatExpr::Binary {
+                                            op: FlatBinOp::BitAnd,
+                                            lhs: Box::new(dom_mask.clone()),
+                                            rhs: Box::new(FlatExpr::BitVecConst {
+                                                value: 1u64 << i,
+                                                width: dw,
+                                            }),
+                                            width: dw,
+                                        }),
+                                        rhs: Box::new(FlatExpr::BitVecConst {
+                                            value: 0,
+                                            width: dw,
+                                        }),
+                                        width: 1,
+                                    };
+                                    let mut child_env = env.clone();
+                                    child_env.insert(var.clone(), EnvVal::ModelElem(elem.clone()));
+                                    let pred = self
+                                        .lower_value_expr(body, &child_env, at_val, allow_next)?;
+                                    let val_expr = self.lower_value_expr(
+                                        &Expr::Ident(var.clone()),
+                                        &child_env,
+                                        at_val,
+                                        allow_next,
+                                    )?;
+                                    acc = FlatExpr::Ite {
+                                        cond: Box::new(and_expr(in_dom, pred)),
+                                        then_br: Box::new(val_expr),
+                                        else_br: Box::new(acc),
+                                        width: vw,
+                                    };
+                                }
+                                return Ok(acc);
+                            }
+                            ScalarType::IntBitSet(w) if w > 0 => {
+                                let iw = self.opts.int_width;
+                                let mut acc = FlatExpr::BitVecConst {
+                                    value: (w - 1) as u64,
+                                    width: iw,
+                                };
+                                for i in (0..w - 1).rev() {
+                                    let in_dom = FlatExpr::Binary {
+                                        op: FlatBinOp::Neq,
+                                        lhs: Box::new(FlatExpr::Binary {
+                                            op: FlatBinOp::BitAnd,
+                                            lhs: Box::new(dom_mask.clone()),
+                                            rhs: Box::new(FlatExpr::BitVecConst {
+                                                value: 1u64 << i,
+                                                width: dw,
+                                            }),
+                                            width: dw,
+                                        }),
+                                        rhs: Box::new(FlatExpr::BitVecConst {
+                                            value: 0,
+                                            width: dw,
+                                        }),
+                                        width: 1,
+                                    };
+                                    let mut child_env = env.clone();
+                                    child_env.insert(var.clone(), EnvVal::IntVal(i as u64));
+                                    let pred = self
+                                        .lower_value_expr(body, &child_env, at_val, allow_next)?;
+                                    acc = FlatExpr::Ite {
+                                        cond: Box::new(and_expr(in_dom, pred)),
+                                        then_br: Box::new(FlatExpr::BitVecConst {
+                                            value: i as u64,
+                                            width: iw,
+                                        }),
+                                        else_br: Box::new(acc),
+                                        width: iw,
+                                    };
+                                }
+                                return Ok(acc);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Err(format!("Unsupported CHOOSE domain {:?}", domain));
+                };
                 if elems.is_empty() {
                     return Err("CHOOSE over empty domain".to_string());
                 }
@@ -6252,9 +6696,18 @@ impl<'a> Lowerer<'a> {
                     guard: FlatExpr::BoolConst(true),
                     updates: BTreeMap::new(),
                 }];
+                let orig_inputs = self.inputs.len();
                 let partials = clone_lowerer.lower_action_expr(act_expr, env, seed)?;
                 let mut acc = FlatExpr::BoolConst(false);
                 for p in partials {
+                    if clone_lowerer.inputs.len() > orig_inputs
+                        && flat_expr_has_input_ge(&p.guard, orig_inputs)
+                    {
+                        return Err(
+                            "ENABLED over action with dynamic symbolic existential input is not supported"
+                                .to_string(),
+                        );
+                    }
                     acc = or_expr(acc, p.guard);
                 }
                 Ok(acc)
@@ -6836,6 +7289,7 @@ impl<'a> Lowerer<'a> {
                         body
                     ))
                 }
+                ScalarType::BitSet(univ) => self.elem_to_bitmask_in(body, univ, env, allow_next),
                 _ => {
                     let v = self.lower_value_expr(body, env, at_val, allow_next)?;
                     Ok(self.int_to_bitmask(v, w))
@@ -7654,6 +8108,87 @@ impl<'a> Lowerer<'a> {
         Err(format!("Unsupported Quantify domain {:?}", set_expr))
     }
 
+    fn lower_seq_len(
+        &self,
+        seq_expr: &Expr,
+        env: &BTreeMap<String, EnvVal>,
+        at_val: Option<&FlatExpr>,
+        allow_next: bool,
+    ) -> Result<FlatExpr, String> {
+        let iw = self.opts.int_width;
+        if let Expr::Ident(id) = seq_expr {
+            if let Some(EnvVal::LocalOp(d)) = env.get(id) {
+                if d.params.is_empty() {
+                    let mut next_env = env.clone();
+                    next_env.remove(id);
+                    return self.lower_seq_len(&d.body, &next_env, at_val, allow_next);
+                }
+            }
+            if let Some(EnvVal::Expr(e)) = env.get(id) {
+                let mut next_env = env.clone();
+                next_env.remove(id);
+                return self.lower_seq_len(e, &next_env, at_val, allow_next);
+            }
+        }
+        if let Expr::Call { name, args } = seq_expr {
+            if name == "Append" && args.len() == 2 {
+                let base_len = self.lower_seq_len(&args[0], env, at_val, allow_next)?;
+                return Ok(FlatExpr::Binary {
+                    op: FlatBinOp::Add,
+                    lhs: Box::new(base_len),
+                    rhs: Box::new(FlatExpr::BitVecConst {
+                        value: 1,
+                        width: iw,
+                    }),
+                    width: iw,
+                });
+            }
+            if name == "Tail" && args.len() == 1 {
+                let base_len = self.lower_seq_len(&args[0], env, at_val, allow_next)?;
+                return Ok(FlatExpr::Binary {
+                    op: FlatBinOp::Sub,
+                    lhs: Box::new(base_len),
+                    rhs: Box::new(FlatExpr::BitVecConst {
+                        value: 1,
+                        width: iw,
+                    }),
+                    width: iw,
+                });
+            }
+        }
+        if let Expr::If {
+            cond,
+            then_br,
+            else_br,
+        } = seq_expr
+        {
+            let c = self.lower_value_expr(cond, env, at_val, allow_next)?;
+            let t = self.lower_seq_len(then_br, env, at_val, allow_next)?;
+            let e = self.lower_seq_len(else_br, env, at_val, allow_next)?;
+            return Ok(FlatExpr::Ite {
+                cond: Box::new(c),
+                then_br: Box::new(t),
+                else_br: Box::new(e),
+                width: iw,
+            });
+        }
+        if let Some(VarLayout::Seq { len_var, .. }) = self.resolve_static_layout(seq_expr, env) {
+            let is_primed = matches!(seq_expr, Expr::Prime(_));
+            return Ok(if is_primed && allow_next {
+                FlatExpr::NextVar(len_var)
+            } else {
+                FlatExpr::Var(len_var)
+            });
+        }
+        if let Expr::Tuple(elems) = seq_expr {
+            return Ok(FlatExpr::BitVecConst {
+                value: elems.len() as u64,
+                width: iw,
+            });
+        }
+        Err(format!("Len() argument {:?} is not a sequence", seq_expr))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lower_quantifier_value(
         &self,
@@ -7975,6 +8510,20 @@ impl<'a> Lowerer<'a> {
             return Ok(FlatExpr::BoolConst(true));
         }
 
+        // `rec \in [f1 : S1, f2 : S2]` -> `rec.f1 \in S1 /\ rec.f2 \in S2`
+        if let Expr::RecordSet(fields) = resolved_rhs {
+            let mut acc = FlatExpr::BoolConst(true);
+            for (fname, fset) in fields {
+                let fa = Expr::FieldAccess {
+                    base: Box::new(lhs.clone()),
+                    field: fname.clone(),
+                };
+                let term = self.lower_membership(&fa, fset, env, at_val, allow_next)?;
+                acc = and_expr(acc, term);
+            }
+            return Ok(acc);
+        }
+
         // Tagged record set membership (rec in msgs / Q1b)
         if let Some(entries) = self.try_resolve_record_set_view(rhs, env, at_val, allow_next)? {
             return self.lower_record_membership_in_view(lhs, &entries, env, allow_next);
@@ -8012,20 +8561,6 @@ impl<'a> Lowerer<'a> {
             return Ok(or_expr(a, b));
         }
 
-        // `rec \in [f1 : S1, f2 : S2]` -> `rec.f1 \in S1 /\ rec.f2 \in S2`
-        if let Expr::RecordSet(fields) = resolved_rhs {
-            let mut acc = FlatExpr::BoolConst(true);
-            for (fname, fset) in fields {
-                let fa = Expr::FieldAccess {
-                    base: Box::new(lhs.clone()),
-                    field: fname.clone(),
-                };
-                let term = self.lower_membership(&fa, fset, env, at_val, allow_next)?;
-                acc = and_expr(acc, term);
-            }
-            return Ok(acc);
-        }
-
         // `f \in [D -> C]` -> `\A d \in D : f[d] \in C`
         if let Expr::FuncSet { domain, codomain } = resolved_rhs {
             if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
@@ -8047,13 +8582,57 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // `<<a, b>> \in A \X B` -> `(a \in A) /\ (b \in B)`
+        // `s \in Seq(ElemSet)` -> `\A i \in 1..Len(s) : s[i] \in ElemSet`
+        if let Expr::Call { name, args } = resolved_rhs {
+            if name == "Seq" && args.len() == 1 {
+                if let Some(VarLayout::Seq { max_len, .. }) = self.resolve_static_layout(lhs, env) {
+                    let len_fe = self.lower_seq_len(lhs, env, at_val, allow_next)?;
+                    let iw = len_fe.width(&self.vars, &self.inputs);
+                    let mut acc = FlatExpr::BoolConst(true);
+                    for idx in 1..=max_len {
+                        let in_b = FlatExpr::Binary {
+                            op: FlatBinOp::Ulte,
+                            lhs: Box::new(FlatExpr::BitVecConst {
+                                value: idx as u64,
+                                width: iw,
+                            }),
+                            rhs: Box::new(len_fe.clone()),
+                            width: 1,
+                        };
+                        let elem_app = Expr::FuncApp {
+                            func: Box::new(lhs.clone()),
+                            arg: Box::new(Expr::Int(idx as u64)),
+                        };
+                        let m =
+                            self.lower_membership(&elem_app, &args[0], env, at_val, allow_next)?;
+                        acc = and_expr(acc, implies_expr(in_b, m));
+                    }
+                    return Ok(acc);
+                }
+            }
+        }
+
+        // `<<a, b>> \in A \X B` or tuple-layout `x \in A \X B` -> `(x[1] \in A) /\ (x[2] \in B)`
         if let Expr::Cartesian(parts) = resolved_rhs {
             if let Expr::Tuple(elems) = lhs {
                 if elems.len() == parts.len() {
                     let mut acc = FlatExpr::BoolConst(true);
                     for (e, p) in elems.iter().zip(parts.iter()) {
                         let m = self.lower_membership(e, p, env, at_val, allow_next)?;
+                        acc = and_expr(acc, m);
+                    }
+                    return Ok(acc);
+                }
+            }
+            if let Some(VarLayout::Record(fields)) = self.resolve_static_layout(lhs, env) {
+                if (1..=parts.len()).all(|i| fields.contains_key(&i.to_string())) {
+                    let mut acc = FlatExpr::BoolConst(true);
+                    for (idx, p) in parts.iter().enumerate() {
+                        let item = Expr::FuncApp {
+                            func: Box::new(lhs.clone()),
+                            arg: Box::new(Expr::Int((idx + 1) as u64)),
+                        };
+                        let m = self.lower_membership(&item, p, env, at_val, allow_next)?;
                         acc = and_expr(acc, m);
                     }
                     return Ok(acc);
@@ -8311,15 +8890,10 @@ impl<'a> Lowerer<'a> {
                                             width: self.enum_ty.bit_width(),
                                         }
                                     }),
-                                    ScalarType::OptInt { width, sentinel } => {
-                                        if &e == sentinel {
-                                            let m = if *width >= 64 {
-                                                u64::MAX
-                                            } else {
-                                                (1u64 << *width) - 1
-                                            };
+                                    ScalarType::OptInt { width, .. } => {
+                                        if let Some(code) = expected_ty.opt_int_sentinel_code(&e) {
                                             Some(FlatExpr::BitVecConst {
-                                                value: m,
+                                                value: code,
                                                 width: *width,
                                             })
                                         } else {
@@ -8491,6 +9065,32 @@ fn finalize_partials(partials: Vec<PartialAction>) -> Vec<FlatAction> {
         });
     }
     actions
+}
+
+fn flat_expr_has_input_ge(expr: &FlatExpr, min_id: usize) -> bool {
+    match expr {
+        FlatExpr::Input(id) => *id >= min_id,
+        FlatExpr::BoolConst(_)
+        | FlatExpr::BitVecConst { .. }
+        | FlatExpr::Var(_)
+        | FlatExpr::NextVar(_) => false,
+        FlatExpr::Not(inner) | FlatExpr::BitNot { expr: inner, .. } => {
+            flat_expr_has_input_ge(inner, min_id)
+        }
+        FlatExpr::Binary { lhs, rhs, .. } => {
+            flat_expr_has_input_ge(lhs, min_id) || flat_expr_has_input_ge(rhs, min_id)
+        }
+        FlatExpr::Ite {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => {
+            flat_expr_has_input_ge(cond, min_id)
+                || flat_expr_has_input_ge(then_br, min_id)
+                || flat_expr_has_input_ge(else_br, min_id)
+        }
+    }
 }
 
 fn sanitize_btor(s: &str) -> String {
@@ -8786,6 +9386,44 @@ fn scan_set_usage(
                             out.entry(target)
                                 .or_insert_with(|| ScalarType::BitSet(elems));
                         }
+                    } else if let Expr::RecordSet(fields) = cod {
+                        for (fname, fset) in fields {
+                            if let Expr::Subset(inner) = fset {
+                                if let Some(elems) = resolve_finite_set_in_expr(inner, finite_sets)
+                                {
+                                    out.entry(fname.clone())
+                                        .or_insert_with(|| ScalarType::BitSet(elems));
+                                }
+                            } else if let Some(elems) =
+                                resolve_finite_set_in_expr(fset, finite_sets)
+                            {
+                                let non_nums: Vec<String> = elems
+                                    .iter()
+                                    .filter(|e| e.parse::<u64>().is_err())
+                                    .cloned()
+                                    .collect();
+                                if !non_nums.is_empty() && elems.len() > non_nums.len() {
+                                    out.entry(fname.clone()).or_insert_with(|| {
+                                        ScalarType::OptInt {
+                                            width: 64,
+                                            sentinels: non_nums,
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    } else if let Some(elems) = resolve_finite_set_in_expr(cod, finite_sets) {
+                        let non_nums: Vec<String> = elems
+                            .iter()
+                            .filter(|e| e.parse::<u64>().is_err())
+                            .cloned()
+                            .collect();
+                        if !non_nums.is_empty() && elems.len() > non_nums.len() {
+                            out.entry(target).or_insert_with(|| ScalarType::OptInt {
+                                width: 64,
+                                sentinels: non_nums,
+                            });
+                        }
                     }
                 }
             }
@@ -8869,6 +9507,19 @@ fn scan_set_usage(
                 if let Some(elems) = finite_sets.get(set_name) {
                     out.entry(target)
                         .or_insert_with(|| ScalarType::BitSet(elems.clone()));
+                }
+            }
+            if let (Some(target), Some(elems)) = (
+                extract_set_var_name(lhs),
+                resolve_finite_set_in_expr(rhs, finite_sets),
+            ) {
+                let replace = match out.get(&target) {
+                    None => true,
+                    Some(ScalarType::BitSet(prev)) => elems.len() > prev.len(),
+                    _ => false,
+                };
+                if replace {
+                    out.insert(target, ScalarType::BitSet(elems));
                 }
             }
             scan_set_usage(
@@ -9128,6 +9779,17 @@ fn resolve_finite_set_in_expr(
             lhs,
             ..
         } => resolve_finite_set_in_expr(lhs, finite_sets),
+        Expr::SetEnum(elems) if !elems.is_empty() => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                match e {
+                    Expr::Str(s) => out.push(s.clone()),
+                    Expr::Int(v) => out.push(v.to_string()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
         Expr::Binary {
             op: BinOp::SetCup,
             lhs,
@@ -9441,7 +10103,7 @@ fn collect_all_strings(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_all_strings(e, out);
             }
         }
-        Expr::Record(fields) => {
+        Expr::Record(fields) | Expr::RecordSet(fields) => {
             for (_, e) in fields {
                 collect_all_strings(e, out);
             }
@@ -10337,6 +10999,45 @@ fn collect_subset_rhs_for_var<'a>(expr: &'a Expr, var_name: &str, out: &mut Vec<
         | Expr::Ident(_)
         | Expr::Prime(_)
         | Expr::At => {}
+    }
+}
+
+fn zero_layout_val(layout: &VarLayout, vars: &[FlatVar]) -> LayoutVal {
+    match layout {
+        VarLayout::Scalar(id) => {
+            let w = vars[*id].ty.bit_width();
+            if matches!(vars[*id].ty, ScalarType::Bool) {
+                LayoutVal::Scalar(FlatExpr::BoolConst(false))
+            } else {
+                LayoutVal::Scalar(FlatExpr::BitVecConst { value: 0, width: w })
+            }
+        }
+        VarLayout::Record(fields) => LayoutVal::Record(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), zero_layout_val(v, vars)))
+                .collect(),
+        ),
+        VarLayout::Map { domain, slots } => LayoutVal::Map {
+            domain: domain.clone(),
+            slots: slots
+                .iter()
+                .map(|(k, v)| (k.clone(), zero_layout_val(v, vars)))
+                .collect(),
+        },
+        VarLayout::Seq { len_var, elems, .. } => LayoutVal::Seq {
+            len: FlatExpr::BitVecConst {
+                value: 0,
+                width: vars[*len_var].ty.bit_width(),
+            },
+            elems: elems.iter().map(|e| zero_layout_val(e, vars)).collect(),
+        },
+        VarLayout::TaggedRecordSet { variants } => LayoutVal::TaggedRecordSet {
+            slot_vals: variants
+                .iter()
+                .map(|v| vec![FlatExpr::BoolConst(false); v.slot_vars.len()])
+                .collect(),
+        },
     }
 }
 

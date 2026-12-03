@@ -1425,3 +1425,302 @@ NonNegative == bal >= 0
         ),
     }
 }
+
+#[test]
+fn test_instance_refinement_peterson_lock_and_ewd840_td() {
+    // 1. Positive: Peterson refines Lock via `L == INSTANCE Lock WITH pc <- ..., lock <- ...` (`LSpec == L!Spec`).
+    let mut tmp_dir = std::env::temp_dir();
+    tmp_dir.push(format!("zorn_test_refinement_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let peterson_cfg_path = tmp_dir.join("PetersonRef.cfg");
+    std::fs::write(
+        &peterson_cfg_path,
+        "SPECIFICATION Spec\nINVARIANTS TypeOK Inv\nPROPERTY LSpec\n",
+    )
+    .expect("write PetersonRef.cfg");
+
+    let (peterson_flat, _) = compile_files(
+        Path::new("benchmarks/specs/Peterson.tla"),
+        &peterson_cfg_path,
+        LowerOptions { int_width: 8 },
+    )
+    .expect("Peterson with PROPERTY LSpec should compile");
+    assert_eq!(peterson_flat.init_properties.len(), 1);
+    assert_eq!(peterson_flat.action_properties.len(), 1);
+    assert!(peterson_flat.skipped_properties.is_empty());
+
+    match NativeEngine::new(&peterson_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 42),
+        other => panic!(
+            "Expected Peterson LSpec refinement ExhaustiveSafe(42), got {:?}",
+            other
+        ),
+    }
+
+    // 2. Positive: EWD840 refines SyncTerminationDetection via implicit `TD == INSTANCE SyncTerminationDetection` (`TDSpec == TD!Spec`).
+    let (ewd_flat, _) = compile_files(
+        Path::new("benchmarks/specs/EWD840.tla"),
+        Path::new("benchmarks/specs/EWD840.cfg"),
+        LowerOptions { int_width: 8 },
+    )
+    .expect("EWD840 with PROPERTY TDSpec should compile");
+    assert_eq!(ewd_flat.init_properties.len(), 1);
+    assert_eq!(ewd_flat.action_properties.len(), 1);
+    assert_eq!(ewd_flat.liveness_properties.len(), 1);
+    assert_eq!(ewd_flat.skipped_properties, vec!["TDSpec (fairness)"]);
+
+    match NativeEngine::new(&ewd_flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        check_liveness: true,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 302),
+        other => panic!(
+            "Expected EWD840 TDSpec refinement ExhaustiveSafe(302), got {:?}",
+            other
+        ),
+    }
+
+    // 3. Negative (Next violation): mutate Peterson's `pc_translation` so `"a1"` maps to `"cs"`,
+    // creating an illegal abstract jump `"l0" -> "cs"` that violates `Lock!Next`.
+    let lock_src = std::fs::read_to_string("benchmarks/specs/Lock.tla").expect("read Lock.tla");
+    let peterson_src =
+        std::fs::read_to_string("benchmarks/specs/Peterson.tla").expect("read Peterson.tla");
+    std::fs::write(tmp_dir.join("Lock.tla"), &lock_src).expect("write Lock.tla");
+
+    let broken_next_src = peterson_src.replace(
+        r#"[] (label \in {"a1", "a2", "a3"}) -> "l1""#,
+        r#"[] (label = "a1") -> "cs"
+    [] (label \in {"a2", "a3"}) -> "l1""#,
+    );
+    let broken_next_tla = tmp_dir.join("PetersonBadNext.tla");
+    std::fs::write(&broken_next_tla, broken_next_src).expect("write PetersonBadNext.tla");
+    let (bad_next_flat, _) = compile_files(
+        &broken_next_tla,
+        &peterson_cfg_path,
+        LowerOptions { int_width: 8 },
+    )
+    .expect("PetersonBadNext should compile");
+    match NativeEngine::new(&bad_next_flat).check(&NativeOptions {
+        workers: 1,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "LSpec (Next)");
+            assert!(trace.len() >= 2);
+        }
+        other => panic!(
+            "Expected PetersonBadNext to fail LSpec (Next), got {:?}",
+            other
+        ),
+    }
+
+    // 4. Negative (Init violation): mutate Peterson's `pc_translation` so `"a0"` maps to `"l1"`,
+    // violating `Lock!Init` (`pc = [self \in ProcSet |-> "l0"]`) at the initial state.
+    let broken_init_src = peterson_src.replace(
+        r#"CASE (label = "a0") -> "l0""#,
+        r#"CASE (label = "a0") -> "l1""#,
+    );
+    let broken_init_tla = tmp_dir.join("PetersonBadInit.tla");
+    std::fs::write(&broken_init_tla, broken_init_src).expect("write PetersonBadInit.tla");
+    let (bad_init_flat, _) = compile_files(
+        &broken_init_tla,
+        &peterson_cfg_path,
+        LowerOptions { int_width: 8 },
+    )
+    .expect("PetersonBadInit should compile");
+    match NativeEngine::new(&bad_init_flat).check(&NativeOptions {
+        workers: 2,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "LSpec (Init)");
+            assert_eq!(trace.len(), 1);
+        }
+        other => panic!(
+            "Expected PetersonBadInit to fail LSpec (Init), got {:?}",
+            other
+        ),
+    }
+
+    // 5. Negative (EWD840 Next violation): allow an inactive node to send a message and wake another node,
+    // violating `SyncTerminationDetection!Wakeup`'s precondition `active[i]`.
+    let std_src = std::fs::read_to_string("benchmarks/specs/SyncTerminationDetection.tla")
+        .expect("read SyncTerminationDetection.tla");
+    let ewd_src = std::fs::read_to_string("benchmarks/specs/EWD840.tla").expect("read EWD840.tla");
+    std::fs::write(tmp_dir.join("SyncTerminationDetection.tla"), &std_src)
+        .expect("write SyncTerminationDetection.tla");
+    let broken_ewd_src = ewd_src.replace(
+        "SendMsg(i) ==\n  /\\ active[i]",
+        "SendMsg(i) ==\n  /\\ TRUE",
+    );
+    let broken_ewd_tla = tmp_dir.join("EWD840Bad.tla");
+    let broken_ewd_cfg = tmp_dir.join("EWD840Bad.cfg");
+    std::fs::write(&broken_ewd_tla, broken_ewd_src).expect("write EWD840Bad.tla");
+    std::fs::write(
+        &broken_ewd_cfg,
+        "CONSTANTS\n  N = 3\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\nPROPERTY TDSpec\n",
+    )
+    .expect("write EWD840Bad.cfg");
+    let (bad_ewd_flat, _) = compile_files(
+        &broken_ewd_tla,
+        &broken_ewd_cfg,
+        LowerOptions { int_width: 8 },
+    )
+    .expect("EWD840Bad should compile");
+    match NativeEngine::new(&bad_ewd_flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "TDSpec (Next)");
+            assert!(trace.len() >= 2);
+        }
+        other => panic!("Expected EWD840Bad to fail TDSpec (Next), got {:?}", other),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_multifile_extends_and_qualified_instance_ops() {
+    let mut tmp_dir = std::env::temp_dir();
+    tmp_dir.push(format!("zorn_test_extends_inst_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    std::fs::write(
+        tmp_dir.join("Helpers.tla"),
+        r#"
+---- MODULE Helpers ----
+EXTENDS Naturals
+CONSTANT Limit
+NextStep(v) == IF v < Limit THEN v + 1 ELSE 0
+====
+"#,
+    )
+    .expect("write Helpers.tla");
+
+    std::fs::write(
+        tmp_dir.join("AbstractCounter.tla"),
+        r#"
+---- MODULE AbstractCounter ----
+EXTENDS Naturals
+VARIABLES abs
+vars == <<abs>>
+Init == abs = 0
+Step == abs' = abs + 1 \/ abs' = 0
+Spec == Init /\ [][Step]_vars
+Within(m) == abs <= m
+====
+"#,
+    )
+    .expect("write AbstractCounter.tla");
+
+    let good_tla = tmp_dir.join("ConcreteCounter.tla");
+    std::fs::write(
+        &good_tla,
+        r#"
+---- MODULE ConcreteCounter ----
+EXTENDS Naturals, Helpers
+VARIABLES x, phase
+vars == <<x, phase>>
+A == INSTANCE AbstractCounter WITH abs <- x
+Init == x = 0 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ phase' = 1 /\ UNCHANGED x)
+    \/ (phase = 1 /\ phase' = 0 /\ x' = NextStep(x))
+Spec == Init /\ [][Next]_vars
+Inv == A!Within(Limit)
+====
+"#,
+    )
+    .expect("write ConcreteCounter.tla");
+
+    let cfg = tmp_dir.join("ConcreteCounter.cfg");
+    std::fs::write(
+        &cfg,
+        "CONSTANTS\n  Limit = 3\nSPECIFICATION Spec\nINVARIANT Inv\nPROPERTY A!Spec\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write ConcreteCounter.cfg");
+
+    // Positive: ConcreteCounter alternates abstract stuttering (phase 0->1) and valid step (x -> NextStep(x)).
+    let (flat, _) =
+        compile_files(&good_tla, &cfg, LowerOptions { int_width: 8 }).expect("compile good");
+    assert_eq!(flat.init_properties.len(), 1);
+    assert_eq!(flat.action_properties.len(), 1);
+    match NativeEngine::new(&flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 8),
+        other => panic!(
+            "Expected ConcreteCounter ExhaustiveSafe(8), got {:?}",
+            other
+        ),
+    }
+
+    // Negative: jump by +2 violates `A!Step` (`A!Spec (Next)`).
+    let bad_tla = tmp_dir.join("ConcreteCounterBad.tla");
+    std::fs::write(
+        &bad_tla,
+        r#"
+---- MODULE ConcreteCounterBad ----
+EXTENDS Naturals, Helpers
+VARIABLES x, phase
+vars == <<x, phase>>
+A == INSTANCE AbstractCounter WITH abs <- x
+Init == x = 0 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ phase' = 1 /\ UNCHANGED x)
+    \/ (phase = 1 /\ phase' = 0 /\ x' = IF x + 2 <= Limit THEN x + 2 ELSE 0)
+Spec == Init /\ [][Next]_vars
+Inv == A!Within(Limit)
+====
+"#,
+    )
+    .expect("write ConcreteCounterBad.tla");
+
+    let (bad_flat, _) =
+        compile_files(&bad_tla, &cfg, LowerOptions { int_width: 8 }).expect("compile bad");
+    match NativeEngine::new(&bad_flat).check(&NativeOptions {
+        workers: 1,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "A!Spec (Next)");
+            assert!(trace.len() >= 2);
+        }
+        other => panic!(
+            "Expected ConcreteCounterBad to fail A!Spec (Next), got {:?}",
+            other
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

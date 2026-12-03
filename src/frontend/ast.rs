@@ -1,11 +1,20 @@
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
+pub struct InstanceDecl {
+    pub alias: Option<String>,
+    pub params: Vec<String>,
+    pub module: String,
+    pub substitutions: Vec<(String, Expr)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ModuleAst {
     pub name: String,
     pub extends: Vec<String>,
     pub constants: Vec<String>,
     pub variables: Vec<String>,
+    pub instances: Vec<InstanceDecl>,
     pub defs: Vec<OpDef>,
 }
 

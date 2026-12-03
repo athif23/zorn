@@ -1,9 +1,14 @@
 use std::collections::BTreeMap;
 
 use crate::frontend::ast::{
-    BinOp, ConfigAst, ConstValue, ExceptStep, Expr, ModuleAst, OpDef, UnOp,
+    BinOp, ConfigAst, ConstValue, ExceptStep, Expr, InstanceDecl, ModuleAst, OpDef, UnOp,
 };
 use crate::frontend::lexer::{tokenize, Token, TokenKind};
+
+enum TopLevelItem {
+    Def(OpDef),
+    Instance(InstanceDecl),
+}
 
 struct Parser {
     tokens: Vec<Token>,
@@ -49,6 +54,17 @@ impl Parser {
         }
     }
 
+    fn expect_cfg_ident(&mut self) -> Result<String, String> {
+        let mut name = self.expect_ident()?;
+        while *self.peek_kind() == TokenKind::Bang {
+            self.bump();
+            let rhs = self.expect_ident()?;
+            name.push('!');
+            name.push_str(&rhs);
+        }
+        Ok(name)
+    }
+
     fn expect_ident(&mut self) -> Result<String, String> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -81,6 +97,7 @@ impl Parser {
         let mut extends = Vec::new();
         let mut constants = Vec::new();
         let mut variables = Vec::new();
+        let mut instances = Vec::new();
         let mut defs = Vec::new();
 
         while *self.peek_kind() != TokenKind::ModuleEnd && *self.peek_kind() != TokenKind::Eof {
@@ -100,14 +117,16 @@ impl Parser {
                     self.bump();
                     variables.extend(self.parse_ident_list()?);
                 }
-                TokenKind::Assume | TokenKind::Theorem | TokenKind::Instance => {
+                TokenKind::Assume | TokenKind::Theorem => {
                     self.skip_non_def_top_level();
                 }
-                TokenKind::Ident(_) => {
-                    if let Some(def) = self.parse_op_def_or_skip_instance()? {
-                        defs.push(def);
-                    }
+                TokenKind::Instance => {
+                    instances.push(self.parse_instance_decl(None, Vec::new())?);
                 }
+                TokenKind::Ident(_) => match self.parse_op_def_or_instance()? {
+                    TopLevelItem::Def(def) => defs.push(def),
+                    TopLevelItem::Instance(inst) => instances.push(inst),
+                },
                 other => {
                     let t = self.peek();
                     return Err(format!(
@@ -127,6 +146,7 @@ impl Parser {
             extends,
             constants,
             variables,
+            instances,
             defs,
         })
     }
@@ -172,7 +192,37 @@ impl Parser {
         }
     }
 
-    fn parse_op_def_or_skip_instance(&mut self) -> Result<Option<OpDef>, String> {
+    fn parse_instance_decl(
+        &mut self,
+        alias: Option<String>,
+        params: Vec<String>,
+    ) -> Result<InstanceDecl, String> {
+        self.expect(TokenKind::Instance)?;
+        let module = self.expect_ident()?;
+        let mut substitutions = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "WITH") {
+            self.bump();
+            loop {
+                let target = self.expect_ident()?;
+                self.expect(TokenKind::LArrow)?;
+                let expr = self.parse_expr(0)?;
+                substitutions.push((target, expr));
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(InstanceDecl {
+            alias,
+            params,
+            module,
+            substitutions,
+        })
+    }
+
+    fn parse_op_def_or_instance(&mut self) -> Result<TopLevelItem, String> {
         let save = self.pos;
         let name = self.expect_ident()?;
         let mut params = Vec::new();
@@ -185,12 +235,11 @@ impl Parser {
         }
         self.expect(TokenKind::DefEq)?;
         if *self.peek_kind() == TokenKind::Instance {
-            self.skip_non_def_top_level();
-            return Ok(None);
+            let inst = self.parse_instance_decl(Some(name), params)?;
+            return Ok(TopLevelItem::Instance(inst));
         }
         self.pos = save;
-        let _ = (name, params);
-        self.parse_op_def().map(Some)
+        self.parse_op_def().map(TopLevelItem::Def)
     }
 
     fn parse_op_def(&mut self) -> Result<OpDef, String> {
@@ -614,7 +663,14 @@ impl Parser {
                     let _ = self.parse_primary(0)?;
                     "__inline_vars".to_string()
                 } else {
-                    sub.strip_prefix('_').unwrap_or(&sub).to_string()
+                    let mut s = sub.strip_prefix('_').unwrap_or(&sub).to_string();
+                    while *self.peek_kind() == TokenKind::Bang {
+                        self.bump();
+                        let rhs = self.expect_ident()?;
+                        s.push('!');
+                        s.push_str(&rhs);
+                    }
+                    s
                 };
                 return Ok(Expr::AlwaysAction {
                     body: Box::new(body),
@@ -655,7 +711,25 @@ impl Parser {
                         Expr::Ident(n) => n,
                         _ => "mod".to_string(),
                     };
-                    expr = Expr::Ident(format!("{}!{}", lhs_name, rhs));
+                    let qname = format!("{}!{}", lhs_name, rhs);
+                    if *self.peek_kind() == TokenKind::LParen {
+                        self.bump();
+                        let mut args = Vec::new();
+                        if *self.peek_kind() != TokenKind::RParen {
+                            args.push(self.parse_expr(0)?);
+                            while *self.peek_kind() == TokenKind::Comma {
+                                self.bump();
+                                args.push(self.parse_expr(0)?);
+                            }
+                        }
+                        self.expect(TokenKind::RParen)?;
+                        expr = Expr::Call { name: qname, args };
+                    } else if *self.peek_kind() == TokenKind::Prime {
+                        self.bump();
+                        expr = Expr::Prime(qname);
+                    } else {
+                        expr = Expr::Ident(qname);
+                    }
                 }
                 _ => break,
             }
@@ -900,23 +974,37 @@ impl Parser {
                     return self.parse_expr(min_col);
                 }
                 if let Some(sub) = name.strip_prefix("WF_") {
+                    let mut full_sub = sub.to_string();
+                    while *self.peek_kind() == TokenKind::Bang {
+                        self.bump();
+                        let rhs = self.expect_ident()?;
+                        full_sub.push('!');
+                        full_sub.push_str(&rhs);
+                    }
                     if *self.peek_kind() == TokenKind::LParen {
                         self.bump();
                         let act = self.parse_expr(0)?;
                         self.expect(TokenKind::RParen)?;
                         return Ok(Expr::WeakFairness {
-                            subscript: sub.to_string(),
+                            subscript: full_sub,
                             action: Box::new(act),
                         });
                     }
                 }
                 if let Some(sub) = name.strip_prefix("SF_") {
+                    let mut full_sub = sub.to_string();
+                    while *self.peek_kind() == TokenKind::Bang {
+                        self.bump();
+                        let rhs = self.expect_ident()?;
+                        full_sub.push('!');
+                        full_sub.push_str(&rhs);
+                    }
                     if *self.peek_kind() == TokenKind::LParen {
                         self.bump();
                         let act = self.parse_expr(0)?;
                         self.expect(TokenKind::RParen)?;
                         return Ok(Expr::StrongFairness {
-                            subscript: sub.to_string(),
+                            subscript: full_sub,
                             action: Box::new(act),
                         });
                     }
@@ -1056,7 +1144,7 @@ impl Parser {
                         ) {
                             break;
                         }
-                        invariants.push(self.expect_ident()?);
+                        invariants.push(self.expect_cfg_ident()?);
                     }
                 }
                 TokenKind::Ident(ref kw) if kw == "PROPERTY" || kw == "PROPERTIES" => {
@@ -1076,7 +1164,7 @@ impl Parser {
                         ) {
                             break;
                         }
-                        properties.push(self.expect_ident()?);
+                        properties.push(self.expect_cfg_ident()?);
                     }
                 }
                 other => {

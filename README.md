@@ -103,10 +103,10 @@ zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 
 ## Supported Standard TLA+ Subset
 
-- **Structure & config:** `SPECIFICATION`, `INIT` / `NEXT`, `CHECK_DEADLOCK`, `SYMMETRY` (`Permutations(S)` and unions), `CONSTANTS`, `VARIABLES`, `LET ... IN` (including parametric local ops), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`
-- **Expressions:** `CHOOSE`, `DOMAIN`, `UNION`, `ENABLED`, `<=>`, `=<`, `+`, `-`, `*`, `\div`, `%`, unary `-`, sequential primed references (`small' = small - (big' - big)`)
+- **Structure & config:** `SPECIFICATION`, `INIT` / `NEXT`, `CHECK_DEADLOCK`, `SYMMETRY` (`Permutations(S)` and unions), `CONSTANTS`, `VARIABLES`, multi-file `EXTENDS`, `INSTANCE Mod [WITH ...]` and named `M == INSTANCE Mod [WITH ...]` with qualified `M!Op`, `LET ... IN` (including parametric local ops), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`
+- **Expressions:** `CHOOSE`, `DOMAIN`, `UNION`, `ENABLED`, `<=>`, `=<`, `+`, `-`, `*`, `\div`, `%`, unary `-`, sequential primed references (`small' = small - (big' - big)`), primed zero-arg operators (`terminated'`)
 - **Data types:** booleans, fixed-width unsigned/signed integers (`--int-width B`, including `-1` and `Option<Int>` sentinels), interned string/model-value enums, records, compile-time tagged-union message record sets (e.g., `Paxos` `msgs`), finite-domain maps (`[D |-> ...]` and `[D -> C]`), nested 2D maps, chained `EXCEPT`, bounded `Sequences` (`<<>>`, `Append`, `Len`, `Head`, `Tail`, `1..Len(s)`), and bitsets (`BitSet`, `IntBitSet`, `PairBitSet`, `SUBSET`, `Cardinality`, `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, set filters, set maps)
-- **Properties:** state invariants (`INVARIANTS`), deadlocks, two-state action properties (`[][P]_vars`), and liveness (`P ~> Q`, `[]<>Q`, quantified obligations) under `WF_vars` and `SF_vars`
+- **Properties:** state invariants (`INVARIANTS`), deadlocks, two-state action properties (`[][P]_vars`), safety refinement checking (`PROPERTY M!Spec` verifying `M!Init` and `[][M!Next]_M!vars` with abstract stuttering), and liveness (`P ~> Q`, `[]<>Q`, quantified obligations) under `WF_vars` and `SF_vars`
 
 ## Documentation & Contributing
 

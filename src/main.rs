@@ -418,6 +418,17 @@ fn main() {
             println!("[zorn] Symmetry reduction active: {}", desc.join(", "));
         }
     }
+    if !flat.init_properties.is_empty() {
+        let names: Vec<&str> = flat
+            .init_properties
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        println!(
+            "[zorn] Refinement init properties active: {}",
+            names.join(", ")
+        );
+    }
     if !flat.skipped_properties.is_empty() {
         println!(
             "[zorn] Note: skipped {} liveness/temporal properties (not checked yet): {}",
@@ -474,6 +485,7 @@ fn main() {
                     Some(solver_bin.clone())
                 };
                 let can_use_ic3 = resolved_solver.is_some()
+                    && flat.init_properties.is_empty()
                     && flat.action_properties.is_empty()
                     && flat.liveness_properties.is_empty()
                     && (!native_opts.check_deadlock || !flat.inputs.is_empty());

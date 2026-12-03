@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::frontend::ast::{
     BinOp, ConfigAst, ConstValue, ExceptStep, Expr, ModuleAst, OpDef, UnOp,
 };
+use crate::frontend::{prime_expr, state_dependent_zero_arg_ops};
 use crate::ir::{
     FairnessGroup, FlatAction, FlatBinOp, FlatExpr, FlatInput, FlatSystem, FlatVar,
     LivenessProperty, ScalarType, SymmetryGroup, SymmetrySpec, SymmetryValKind, SymmetryVarFamily,
@@ -438,7 +439,8 @@ impl<'a> Lowerer<'a> {
             inv_expr = and_expr(inv_expr, lowered);
         }
 
-        // 4. Lower all PROPERTIES: two-state action properties `[][P]_vars` and leads-to liveness `P ~> Q`.
+        // 4. Lower all PROPERTIES: refinement `M!Spec`, two-state action properties `[][P]_vars`, and leads-to liveness `P ~> Q`.
+        let mut init_properties = Vec::new();
         let mut action_properties = Vec::new();
         let mut liveness_properties = Vec::new();
         let mut skipped_properties = Vec::new();
@@ -447,9 +449,50 @@ impl<'a> Lowerer<'a> {
                 skipped_properties.push(prop_name.clone());
                 continue;
             };
-            if let Expr::AlwaysAction { body, .. } = &prop_def.body {
-                let lowered = self.lower_value_expr(body, &BTreeMap::new(), None, true)?;
-                action_properties.push((prop_name.clone(), lowered));
+            let mut conjuncts = Vec::new();
+            let mut visited = BTreeSet::new();
+            visited.insert(prop_name.clone());
+            self.flatten_property_conjuncts(&prop_def.body, &mut visited, &mut conjuncts);
+
+            if conjuncts.len() == 1 {
+                if let Expr::AlwaysAction { body, subscript } = &conjuncts[0] {
+                    let step = self.lower_value_expr(body, &BTreeMap::new(), None, true)?;
+                    let stutter = self.lower_subscript_stutter(subscript)?;
+                    action_properties.push((prop_name.clone(), or_expr(step, stutter)));
+                    continue;
+                }
+            }
+
+            if conjuncts
+                .iter()
+                .any(|c| matches!(c, Expr::AlwaysAction { .. }))
+            {
+                // Refinement specification (e.g. `LSpec == L!Spec` -> `L!Init /\ [][L!Next]_L!vars`).
+                let mut init_acc: Option<FlatExpr> = None;
+                for c in &conjuncts {
+                    if let Expr::AlwaysAction { body, subscript } = c {
+                        let step = self.lower_value_expr(body, &BTreeMap::new(), None, true)?;
+                        let stutter = self.lower_subscript_stutter(subscript)?;
+                        action_properties
+                            .push((format!("{} (Next)", prop_name), or_expr(step, stutter)));
+                    } else if contains_leads_to(c) {
+                        match self.lower_liveness_property(prop_name, c, &BTreeMap::new()) {
+                            Ok(lp) if !lp.obligations.is_empty() => liveness_properties.push(lp),
+                            _ => skipped_properties.push(format!("{} (liveness)", prop_name)),
+                        }
+                    } else if contains_weak_fairness(c) || contains_strong_fairness(c) {
+                        skipped_properties.push(format!("{} (fairness)", prop_name));
+                    } else {
+                        let lowered = self.lower_value_expr(c, &BTreeMap::new(), None, false)?;
+                        init_acc = Some(match init_acc {
+                            Some(prev) => and_expr(prev, lowered),
+                            None => lowered,
+                        });
+                    }
+                }
+                if let Some(init_expr) = init_acc {
+                    init_properties.push((format!("{} (Init)", prop_name), init_expr));
+                }
             } else if contains_leads_to(&prop_def.body) {
                 match self.lower_liveness_property(prop_name, &prop_def.body, &BTreeMap::new()) {
                     Ok(lp) if !lp.obligations.is_empty() => liveness_properties.push(lp),
@@ -490,6 +533,7 @@ impl<'a> Lowerer<'a> {
             inputs: self.inputs,
             actions,
             invariant: inv_expr,
+            init_properties,
             action_properties,
             weak_fairness,
             strong_fairness,
@@ -4494,6 +4538,18 @@ impl<'a> Lowerer<'a> {
                 if let Some(VarLayout::Scalar(id)) = self.layouts.get(name) {
                     return Ok(FlatExpr::NextVar(*id));
                 }
+                if let Some(def) = self.defs.get(name) {
+                    if def.params.is_empty() {
+                        let primed_body = self.prime_ast_expr(&def.body);
+                        return self.lower_value_expr_with_hint(
+                            &primed_body,
+                            env,
+                            at_val,
+                            true,
+                            set_hint,
+                        );
+                    }
+                }
                 Err(format!("Unsupported primed scalar '{}'", name))
             }
 
@@ -4668,62 +4724,26 @@ impl<'a> Lowerer<'a> {
             }
 
             Expr::FuncApp { func, arg } => {
+                // Inline function constructor application: `([p \in D |-> body])[arg]`
+                if let Expr::FuncConstruct { var, domain, body } = func.as_ref() {
+                    return self
+                        .lower_func_construct_app(var, domain, body, arg, env, at_val, allow_next);
+                }
+
+                // Inline function EXCEPT application: `([base EXCEPT ![k] = v])[arg]`
+                if let Expr::FuncExcept { base, updates } = func.as_ref() {
+                    return self.lower_func_except_app(base, updates, arg, env, at_val, allow_next);
+                }
+
                 // Constant function operator (e.g. `Owner[w]` where `Owner == [w \in Workspaces |-> ...]`)
                 if let Expr::Ident(fname) = func.as_ref() {
                     if !self.layouts.contains_key(fname) {
                         if let Some(def) = self.defs.get(fname) {
                             if def.params.is_empty() {
                                 if let Expr::FuncConstruct { var, domain, body } = &def.body {
-                                    if let Some(elem) = self.try_resolve_static_elem(arg, env) {
-                                        let mut child_env = env.clone();
-                                        child_env.insert(var.clone(), EnvVal::ModelElem(elem));
-                                        return self.lower_value_expr(
-                                            body, &child_env, at_val, allow_next,
-                                        );
-                                    }
-                                    if let Expr::Ident(dname) = domain.as_ref() {
-                                        if let Some(elems) = self.finite_sets.get(dname).cloned() {
-                                            let idx_flat = self
-                                                .lower_value_expr(arg, env, at_val, allow_next)?;
-                                            let idx_w = idx_flat.width(&self.vars, &self.inputs);
-                                            let mut last_env = env.clone();
-                                            last_env.insert(
-                                                var.clone(),
-                                                EnvVal::ModelElem(elems.last().unwrap().clone()),
-                                            );
-                                            let mut acc = self.lower_value_expr(
-                                                body, &last_env, at_val, allow_next,
-                                            )?;
-                                            let vw = acc.width(&self.vars, &self.inputs);
-                                            for elem in elems[..elems.len() - 1].iter().rev() {
-                                                let mut ce = env.clone();
-                                                ce.insert(
-                                                    var.clone(),
-                                                    EnvVal::ModelElem(elem.clone()),
-                                                );
-                                                let v = self.lower_value_expr(
-                                                    body, &ce, at_val, allow_next,
-                                                )?;
-                                                let ev = self.elem_to_u64(elem)?;
-                                                let cond = FlatExpr::Binary {
-                                                    op: FlatBinOp::Eq,
-                                                    lhs: Box::new(idx_flat.clone()),
-                                                    rhs: Box::new(FlatExpr::BitVecConst {
-                                                        value: ev,
-                                                        width: idx_w,
-                                                    }),
-                                                    width: 1,
-                                                };
-                                                acc = FlatExpr::Ite {
-                                                    cond: Box::new(cond),
-                                                    then_br: Box::new(v),
-                                                    else_br: Box::new(acc),
-                                                    width: vw,
-                                                };
-                                            }
-                                            return Ok(acc);
-                                        }
-                                    }
+                                    return self.lower_func_construct_app(
+                                        var, domain, body, arg, env, at_val, allow_next,
+                                    );
                                 }
                             }
                         }
@@ -5166,6 +5186,15 @@ impl<'a> Lowerer<'a> {
                 // Aggregate (Record / Map / Seq) equality or inequality (e.g. `pub # NoPublish`, `rows'[i] = rows[i]`, `dropped' # dropped`).
                 if matches!(op, BinOp::Eq | BinOp::Neq) {
                     if let Some(eq_expr) = self.try_lower_aggregate_eq(lhs, rhs, env, allow_next)? {
+                        return Ok(if *op == BinOp::Eq {
+                            eq_expr
+                        } else {
+                            not_expr(eq_expr)
+                        });
+                    }
+                    if let Some(eq_expr) =
+                        self.try_lower_func_eq(lhs, rhs, env, at_val, allow_next)?
+                    {
                         return Ok(if *op == BinOp::Eq {
                             eq_expr
                         } else {
@@ -5876,11 +5905,274 @@ impl<'a> Lowerer<'a> {
                 }
                 Err(format!("Unknown identifier '{}' in UNCHANGED", name))
             }
-            other => Err(format!(
-                "Unsupported UNCHANGED item in property: {:?}",
-                other
-            )),
+            other => {
+                let primed = self.prime_ast_expr(other);
+                let eq_ast = Expr::Binary {
+                    op: BinOp::Eq,
+                    lhs: Box::new(primed),
+                    rhs: Box::new(other.clone()),
+                };
+                self.lower_value_expr(&eq_ast, env, None, true)
+            }
         }
+    }
+
+    fn prime_ast_expr(&self, expr: &Expr) -> Expr {
+        let state_vars: BTreeSet<String> = self.layouts.keys().cloned().collect();
+        let zero_arg_ops = state_dependent_zero_arg_ops(&self.module.defs, &state_vars);
+        let mut bound = BTreeSet::new();
+        prime_expr(expr, &state_vars, &zero_arg_ops, &mut bound)
+    }
+
+    fn flatten_property_conjuncts(
+        &self,
+        expr: &Expr,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<Expr>,
+    ) {
+        match expr {
+            Expr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.flatten_property_conjuncts(lhs, visited, out);
+                self.flatten_property_conjuncts(rhs, visited, out);
+            }
+            Expr::Ident(name) => {
+                if !self.layouts.contains_key(name) && !visited.contains(name) {
+                    if let Some(def) = self.defs.get(name) {
+                        if def.params.is_empty() {
+                            // Only unwrap when the target is itself a temporal/refinement spec,
+                            // fairness formula, or conjunction of them, so ordinary state predicates
+                            // stay concise unless needed.
+                            if matches!(
+                                def.body,
+                                Expr::AlwaysAction { .. }
+                                    | Expr::WeakFairness { .. }
+                                    | Expr::StrongFairness { .. }
+                                    | Expr::Ident(_)
+                                    | Expr::Binary { op: BinOp::And, .. }
+                            ) {
+                                visited.insert(name.clone());
+                                self.flatten_property_conjuncts(&def.body, visited, out);
+                                visited.remove(name);
+                                return;
+                            }
+                        }
+                    }
+                }
+                out.push(expr.clone());
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
+    fn lower_subscript_stutter(&self, subscript: &str) -> Result<FlatExpr, String> {
+        if subscript == "__inline_vars" {
+            return Ok(FlatExpr::BoolConst(false));
+        }
+        self.lower_unchanged_predicate(&Expr::Ident(subscript.to_string()), &BTreeMap::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_func_construct_app(
+        &self,
+        var: &str,
+        domain: &Expr,
+        body: &Expr,
+        arg: &Expr,
+        env: &BTreeMap<String, EnvVal>,
+        at_val: Option<&FlatExpr>,
+        allow_next: bool,
+    ) -> Result<FlatExpr, String> {
+        if let Some(elem) = self.try_resolve_static_elem(arg, env) {
+            let mut child_env = env.clone();
+            child_env.insert(var.to_string(), EnvVal::ModelElem(elem));
+            return self.lower_value_expr(body, &child_env, at_val, allow_next);
+        }
+        if let Some(elems) = self.try_expand_static_set_with_env(domain, env) {
+            if !elems.is_empty() {
+                let idx_flat = self.lower_value_expr(arg, env, at_val, allow_next)?;
+                let idx_w = idx_flat.width(&self.vars, &self.inputs);
+                let mut last_env = env.clone();
+                last_env.insert(
+                    var.to_string(),
+                    EnvVal::ModelElem(elems.last().unwrap().clone()),
+                );
+                let mut acc = self.lower_value_expr(body, &last_env, at_val, allow_next)?;
+                let vw = acc.width(&self.vars, &self.inputs);
+                for elem in elems[..elems.len() - 1].iter().rev() {
+                    let mut ce = env.clone();
+                    ce.insert(var.to_string(), EnvVal::ModelElem(elem.clone()));
+                    let v = self.lower_value_expr(body, &ce, at_val, allow_next)?;
+                    let ev = self.elem_to_u64(elem)?;
+                    let cond = FlatExpr::Binary {
+                        op: FlatBinOp::Eq,
+                        lhs: Box::new(idx_flat.clone()),
+                        rhs: Box::new(FlatExpr::BitVecConst {
+                            value: ev,
+                            width: idx_w,
+                        }),
+                        width: 1,
+                    };
+                    acc = FlatExpr::Ite {
+                        cond: Box::new(cond),
+                        then_br: Box::new(v),
+                        else_br: Box::new(acc),
+                        width: vw,
+                    };
+                }
+                return Ok(acc);
+            }
+        }
+        Err(format!(
+            "Unsupported function constructor application '[{} \\in {:?} |-> ...][{:?}]'",
+            var, domain, arg
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_func_except_app(
+        &self,
+        base: &Expr,
+        updates: &[(Vec<ExceptStep>, Expr)],
+        arg: &Expr,
+        env: &BTreeMap<String, EnvVal>,
+        at_val: Option<&FlatExpr>,
+        allow_next: bool,
+    ) -> Result<FlatExpr, String> {
+        let base_app = Expr::FuncApp {
+            func: Box::new(base.clone()),
+            arg: Box::new(arg.clone()),
+        };
+        let mut acc = self.lower_value_expr(&base_app, env, at_val, allow_next)?;
+        let static_arg = self.try_resolve_static_elem(arg, env);
+        let mut arg_flat_cache: Option<FlatExpr> = None;
+
+        for (steps, val_expr) in updates {
+            if steps.len() != 1 {
+                return Err(format!(
+                    "Unsupported multi-step EXCEPT in inline function application: {:?}",
+                    steps
+                ));
+            }
+            let ExceptStep::Index(key_expr) = &steps[0] else {
+                return Err(format!(
+                    "Unsupported field EXCEPT in inline function application: {:?}",
+                    steps
+                ));
+            };
+            if let (Some(sa), Some(sk)) = (
+                static_arg.as_ref(),
+                self.try_resolve_static_elem(key_expr, env),
+            ) {
+                if sa == &sk {
+                    acc = self.lower_value_expr(val_expr, env, Some(&acc), allow_next)?;
+                }
+                continue;
+            }
+            let af = match &arg_flat_cache {
+                Some(v) => v.clone(),
+                None => {
+                    let v = self.lower_value_expr(arg, env, at_val, allow_next)?;
+                    arg_flat_cache = Some(v.clone());
+                    v
+                }
+            };
+            let kf = self.lower_value_expr(key_expr, env, at_val, allow_next)?;
+            let cond = FlatExpr::Binary {
+                op: FlatBinOp::Eq,
+                lhs: Box::new(af),
+                rhs: Box::new(kf),
+                width: 1,
+            };
+            let new_val = self.lower_value_expr(val_expr, env, Some(&acc), allow_next)?;
+            let vw = new_val.width(&self.vars, &self.inputs);
+            acc = FlatExpr::Ite {
+                cond: Box::new(cond),
+                then_br: Box::new(new_val),
+                else_br: Box::new(acc),
+                width: vw,
+            };
+        }
+        Ok(acc)
+    }
+
+    fn infer_func_domain_elems(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, EnvVal>,
+    ) -> Option<Vec<String>> {
+        match expr {
+            Expr::FuncConstruct { domain, .. } => self.try_expand_static_set_with_env(domain, env),
+            Expr::FuncExcept { base, .. } => self.infer_func_domain_elems(base, env),
+            Expr::Ident(name) | Expr::Prime(name) => {
+                if let Some(VarLayout::Map { slots, .. }) = self.layouts.get(name) {
+                    return Some(slots.keys().cloned().collect());
+                }
+                if let Some(def) = self.defs.get(name) {
+                    if def.params.is_empty() {
+                        return self.infer_func_domain_elems(&def.body, env);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn is_inline_func_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::FuncConstruct { .. } | Expr::FuncExcept { .. } => true,
+            Expr::Ident(name) if !self.layouts.contains_key(name) => self
+                .defs
+                .get(name)
+                .is_some_and(|d| d.params.is_empty() && self.is_inline_func_expr(&d.body)),
+            _ => false,
+        }
+    }
+
+    fn try_lower_func_eq(
+        &self,
+        lhs: &Expr,
+        rhs: &Expr,
+        env: &BTreeMap<String, EnvVal>,
+        at_val: Option<&FlatExpr>,
+        allow_next: bool,
+    ) -> Result<Option<FlatExpr>, String> {
+        if !self.is_inline_func_expr(lhs) && !self.is_inline_func_expr(rhs) {
+            return Ok(None);
+        }
+        let Some(elems) = self
+            .infer_func_domain_elems(lhs, env)
+            .or_else(|| self.infer_func_domain_elems(rhs, env))
+        else {
+            return Ok(None);
+        };
+        let mut acc = FlatExpr::BoolConst(true);
+        let synth_var = "__zorn_func_eq_dom".to_string();
+        let arg_expr = Expr::Ident(synth_var.clone());
+        let l_app = Expr::FuncApp {
+            func: Box::new(lhs.clone()),
+            arg: Box::new(arg_expr.clone()),
+        };
+        let r_app = Expr::FuncApp {
+            func: Box::new(rhs.clone()),
+            arg: Box::new(arg_expr),
+        };
+        let eq_ast = Expr::Binary {
+            op: BinOp::Eq,
+            lhs: Box::new(l_app),
+            rhs: Box::new(r_app),
+        };
+        for elem in elems {
+            let mut child_env = env.clone();
+            child_env.insert(synth_var.clone(), EnvVal::ModelElem(elem));
+            let term = self.lower_value_expr(&eq_ast, &child_env, at_val, allow_next)?;
+            acc = and_expr(acc, term);
+        }
+        Ok(Some(acc))
     }
 
     fn try_lower_aggregate_eq(

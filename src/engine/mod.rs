@@ -550,6 +550,7 @@ pub struct NativeEngine<'a> {
     all_actions: Vec<usize>,
     dispatch: Option<DispatchTable>,
     inv_prog: ProgSlice,
+    init_prop_progs: Vec<(String, ProgSlice)>,
     action_prop_progs: Vec<(String, ProgSlice)>,
     wf_groups: Vec<Vec<CompiledAction>>,
     sf_groups: Vec<Vec<CompiledAction>>,
@@ -601,6 +602,11 @@ impl<'a> NativeEngine<'a> {
 
         let mut code = Vec::new();
         let inv_prog = compile_expr_to_slice(&sys.invariant, &mut code);
+        let mut init_prop_progs = Vec::with_capacity(sys.init_properties.len());
+        for (name, prop) in &sys.init_properties {
+            let prog = compile_expr_to_slice(prop, &mut code);
+            init_prop_progs.push((name.clone(), prog));
+        }
         let mut action_prop_progs = Vec::with_capacity(sys.action_properties.len());
         for (name, prop) in &sys.action_properties {
             let prog = compile_expr_to_slice(prop, &mut code);
@@ -658,6 +664,9 @@ impl<'a> NativeEngine<'a> {
 
         let mut inv_vars = BTreeSet::new();
         sys.invariant.collect_reads(&mut inv_vars);
+        for (_, prop) in &sys.init_properties {
+            prop.collect_reads(&mut inv_vars);
+        }
         for (_, prop) in &sys.action_properties {
             prop.collect_reads(&mut inv_vars);
         }
@@ -719,6 +728,7 @@ impl<'a> NativeEngine<'a> {
             all_actions,
             dispatch,
             inv_prog,
+            init_prop_progs,
             action_prop_progs,
             wf_groups,
             sf_groups,
@@ -1440,6 +1450,19 @@ impl<'a> NativeEngine<'a> {
     }
 
     #[inline]
+    fn check_init_safety(&self, init: &[u64], inputs: &[u64]) -> Option<String> {
+        if self.eval_prog(self.inv_prog, init, None, inputs) == 0 {
+            return Some("INVARIANT".to_string());
+        }
+        for (name, prog) in &self.init_prop_progs {
+            if self.eval_prog(*prog, init, None, inputs) == 0 {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    #[inline]
     fn check_transition_properties(
         &self,
         curr: &[u64],
@@ -1650,9 +1673,9 @@ impl<'a> NativeEngine<'a> {
             .collect();
         let mut curr_level: Vec<S> = Vec::with_capacity(inits.len());
         for init in inits {
-            if self.eval_prog(self.inv_prog, init.as_slice(), None, &empty_inputs) == 0 {
+            if let Some(violated) = self.check_init_safety(init.as_slice(), &empty_inputs) {
                 return NativeOutcome::Unsafe {
-                    violated_property: "INVARIANT".to_string(),
+                    violated_property: violated,
                     trace: vec![(None, self.decode_state(init.as_slice()))],
                     stats: NativeStats {
                         states_explored: curr_level.len() + 1,
@@ -1863,9 +1886,9 @@ impl<'a> NativeEngine<'a> {
         let mut curr_ids: Vec<u32> = Vec::new();
 
         for init in inits {
-            if self.eval_prog(self.inv_prog, init.as_slice(), None, &empty_inputs) == 0 {
+            if let Some(violated) = self.check_init_safety(init.as_slice(), &empty_inputs) {
                 return NativeOutcome::Unsafe {
-                    violated_property: "INVARIANT".to_string(),
+                    violated_property: violated,
                     trace: vec![(None, self.decode_state(init.as_slice()))],
                     stats: NativeStats {
                         states_explored: all_states.len() + 1,
@@ -2383,9 +2406,9 @@ impl<'a> NativeEngine<'a> {
         let mut head: usize = 0;
 
         for init in inits {
-            if self.eval_prog(self.inv_prog, init.as_slice(), None, &empty_inputs) == 0 {
+            if let Some(violated) = self.check_init_safety(init.as_slice(), &empty_inputs) {
                 return NativeOutcome::Unsafe {
-                    violated_property: "INVARIANT".to_string(),
+                    violated_property: violated,
                     trace: vec![(None, self.decode_state(init.as_slice()))],
                     stats: NativeStats {
                         states_explored: visited.len() + 1,
@@ -2644,9 +2667,9 @@ impl<'a> NativeEngine<'a> {
             .collect();
         let mut level0 = Vec::with_capacity(inits.len());
         for init in inits {
-            if self.eval_prog(self.inv_prog, init.as_slice(), None, &empty_inputs) == 0 {
+            if let Some(violated) = self.check_init_safety(init.as_slice(), &empty_inputs) {
                 return NativeOutcome::Unsafe {
-                    violated_property: "INVARIANT".to_string(),
+                    violated_property: violated,
                     trace: vec![(None, self.decode_state(init.as_slice()))],
                     stats: NativeStats {
                         states_explored: level0.len() + 1,

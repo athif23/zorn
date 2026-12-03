@@ -1570,15 +1570,21 @@ impl<'a> NativeEngine<'a> {
     }
 
     #[inline]
-    fn check_transition_properties(
+    fn check_state_invariant(&self, state: &[u64], inputs: &[u64]) -> Option<String> {
+        if self.eval_prog(self.inv_prog, state, None, inputs) == 0 {
+            Some("INVARIANT".to_string())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn check_action_properties(
         &self,
         curr: &[u64],
         next: &[u64],
         inputs: &[u64],
     ) -> Option<String> {
-        if self.eval_prog(self.inv_prog, next, None, inputs) == 0 {
-            return Some("INVARIANT".to_string());
-        }
         if !self.action_prop_progs.is_empty() && curr != next {
             for (name, prog) in &self.action_prop_progs {
                 if self.eval_prog(*prog, curr, Some(next), inputs) == 0 {
@@ -1587,6 +1593,19 @@ impl<'a> NativeEngine<'a> {
             }
         }
         None
+    }
+
+    #[inline]
+    fn check_transition_properties(
+        &self,
+        curr: &[u64],
+        next: &[u64],
+        inputs: &[u64],
+    ) -> Option<String> {
+        if let Some(v) = self.check_state_invariant(next, inputs) {
+            return Some(v);
+        }
+        self.check_action_properties(curr, next, inputs)
     }
 
     fn build_init_states<S: StateWords>(&self) -> Vec<S> {
@@ -1851,8 +1870,9 @@ impl<'a> NativeEngine<'a> {
                     handles.push(scope.spawn(move || {
                         let mut local_next: Vec<S> = Vec::new();
                         let mut local_trans = 0usize;
-                        let mut shard_batches: [Vec<((u64, u64), S)>; NUM_SHARDS] =
+                        let mut shard_batches: [Vec<LowMemBatchEntry<S>>; NUM_SHARDS] =
                             std::array::from_fn(|_| Vec::new());
+                        let mut newly_added: Vec<(usize, u32, u16)> = Vec::new();
 
                         for (offset, curr) in slice.iter().enumerate() {
                             if stop_ref.load(Ordering::Relaxed) {
@@ -1870,7 +1890,7 @@ impl<'a> NativeEngine<'a> {
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                 local_trans += 1;
 
-                                if let Some(violated) = self.check_transition_properties(
+                                if let Some(violated) = self.check_action_properties(
                                     curr_slice,
                                     next.as_slice(),
                                     &empty_inputs,
@@ -1891,7 +1911,12 @@ impl<'a> NativeEngine<'a> {
                                 };
                                 let fp = fp128_words(key.as_slice());
                                 let shard_id = (fp.0 as usize) & (NUM_SHARDS - 1);
-                                shard_batches[shard_id].push((fp, key));
+                                shard_batches[shard_id].push((
+                                    fp,
+                                    key,
+                                    offset as u32,
+                                    a_idx as u16,
+                                ));
                             }
 
                             if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
@@ -1904,26 +1929,64 @@ impl<'a> NativeEngine<'a> {
                             }
 
                             if (offset & 63) == 63 {
+                                newly_added.clear();
                                 flush_low_mem_batches(
                                     &mut shard_batches,
                                     shards_ref,
                                     &mut local_next,
+                                    &mut newly_added,
                                     total_states_ref,
                                     max_states,
                                     stop_ref,
                                 );
+                                for &(next_pos, parent_off, act_id) in &newly_added {
+                                    let st = &local_next[next_pos];
+                                    if let Some(violated) =
+                                        self.check_state_invariant(st.as_slice(), &empty_inputs)
+                                    {
+                                        let mut guard = violation_ref.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some((
+                                                violated,
+                                                slice[parent_off as usize].clone(),
+                                                Some((act_id as usize, st.clone())),
+                                            ));
+                                        }
+                                        stop_ref.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
                             }
                         }
 
                         if !stop_ref.load(Ordering::Relaxed) {
+                            newly_added.clear();
                             flush_low_mem_batches(
                                 &mut shard_batches,
                                 shards_ref,
                                 &mut local_next,
+                                &mut newly_added,
                                 total_states_ref,
                                 max_states,
                                 stop_ref,
                             );
+                            for &(next_pos, parent_off, act_id) in &newly_added {
+                                let st = &local_next[next_pos];
+                                if let Some(violated) =
+                                    self.check_state_invariant(st.as_slice(), &empty_inputs)
+                                {
+                                    let mut guard = violation_ref.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some((
+                                            violated,
+                                            slice[parent_off as usize].clone(),
+                                            Some((act_id as usize, st.clone())),
+                                        ));
+                                    }
+                                    stop_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
                         }
                         total_trans_ref.fetch_add(local_trans, Ordering::Relaxed);
                         local_next
@@ -1990,9 +2053,9 @@ impl<'a> NativeEngine<'a> {
         let empty_inputs: [u64; 0] = [];
         let mode_label = "parallel-bfs+liveness";
 
-        // Sharded map: state -> dense u32 state ID
-        let shards: Vec<Mutex<FxHashMap<S, u32>>> = (0..NUM_SHARDS)
-            .map(|_| Mutex::new(FxHashMap::with_hasher(FxBuildHasher::default())))
+        // Sharded map: state -> dense u32 state ID (Phase 2 is single-threaded; no Mutex needed)
+        let mut shards: Vec<FxHashMap<S, u32>> = (0..NUM_SHARDS)
+            .map(|_| FxHashMap::with_hasher(FxBuildHasher::default()))
             .collect();
 
         let mut all_states: Vec<S> = Vec::new();
@@ -2016,7 +2079,7 @@ impl<'a> NativeEngine<'a> {
                 };
             }
             let s_idx = (hash_words(init.as_slice()) as usize) & (NUM_SHARDS - 1);
-            let mut map = shards[s_idx].lock().unwrap();
+            let map = &mut shards[s_idx];
             if !map.contains_key(&init) {
                 let id = all_states.len() as u32;
                 map.insert(init.clone(), id);
@@ -2046,71 +2109,78 @@ impl<'a> NativeEngine<'a> {
             };
             let chunk_size = level_len.div_ceil(active_workers);
 
-            // Phase 1 (Parallel): expand every state in `curr_ids`, checking safety + action props.
-            // Returns per-state successor lists `(u_id, Vec<(act_idx, next_state)>)`.
+            // Phase 1 (Parallel): expand every state in `curr_ids` into flat chunk buffers
+            // (zero per-state Vec allocations), checking two-state action properties per edge.
+            // Pure state invariants are checked once per distinct new state in Phase 2.
             #[allow(clippy::type_complexity)]
-            let expanded_chunks: Vec<Vec<(u32, Vec<(u16, S)>)>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(active_workers);
-                let states_ref = &all_states;
-                let stop_ref = &stop_flag;
-                let violation_ref = &violation;
+            let expanded_chunks: Vec<(Vec<u32>, Vec<u32>, Vec<(u16, S)>)> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(active_workers);
+                    let states_ref = &all_states;
+                    let stop_ref = &stop_flag;
+                    let violation_ref = &violation;
 
-                for w in 0..active_workers {
-                    let start = w * chunk_size;
-                    if start >= level_len {
-                        break;
-                    }
-                    let end = (start + chunk_size).min(level_len);
-                    let id_slice = &curr_ids[start..end];
+                    for w in 0..active_workers {
+                        let start = w * chunk_size;
+                        if start >= level_len {
+                            break;
+                        }
+                        let end = (start + chunk_size).min(level_len);
+                        let id_slice = &curr_ids[start..end];
 
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(id_slice.len());
-                        for &u_id in id_slice {
-                            if stop_ref.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let curr = &states_ref[u_id as usize];
-                            let curr_slice = curr.as_slice();
-                            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
-                            let mut succs = Vec::new();
+                        handles.push(scope.spawn(move || {
+                            let mut u_ids = Vec::with_capacity(id_slice.len());
+                            let mut offsets = Vec::with_capacity(id_slice.len() + 1);
+                            let mut succs = Vec::with_capacity(id_slice.len().saturating_mul(4));
+                            offsets.push(0u32);
 
-                            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                                    continue;
+                            for &u_id in id_slice {
+                                if stop_ref.load(Ordering::Relaxed) {
+                                    break;
                                 }
-                                let next = self.apply_action_into(curr, a_idx, &empty_inputs);
-                                if let Some(violated) = self.check_transition_properties(
-                                    curr_slice,
-                                    next.as_slice(),
-                                    &empty_inputs,
-                                ) {
+                                let curr = &states_ref[u_id as usize];
+                                let curr_slice = curr.as_slice();
+                                let (cand_a, cand_b) = self.candidate_actions(curr_slice);
+                                let start_succ = succs.len();
+
+                                for &a_idx in cand_a.iter().chain(cand_b.iter()) {
+                                    if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
+                                        continue;
+                                    }
+                                    let next = self.apply_action_into(curr, a_idx, &empty_inputs);
+                                    if let Some(violated) = self.check_action_properties(
+                                        curr_slice,
+                                        next.as_slice(),
+                                        &empty_inputs,
+                                    ) {
+                                        let mut guard = violation_ref.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some((violated, u_id, Some((a_idx, next))));
+                                        }
+                                        stop_ref.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    succs.push((a_idx as u16, next));
+                                }
+                                if check_deadlock
+                                    && succs.len() == start_succ
+                                    && !stop_ref.load(Ordering::Relaxed)
+                                {
                                     let mut guard = violation_ref.lock().unwrap();
                                     if guard.is_none() {
-                                        *guard = Some((violated, u_id, Some((a_idx, next))));
+                                        *guard = Some(("DEADLOCK".to_string(), u_id, None));
                                     }
                                     stop_ref.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                succs.push((a_idx as u16, next));
+                                u_ids.push(u_id);
+                                offsets.push(succs.len() as u32);
                             }
-                            if check_deadlock
-                                && succs.is_empty()
-                                && !stop_ref.load(Ordering::Relaxed)
-                            {
-                                let mut guard = violation_ref.lock().unwrap();
-                                if guard.is_none() {
-                                    *guard = Some(("DEADLOCK".to_string(), u_id, None));
-                                }
-                                stop_ref.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            out.push((u_id, succs));
-                        }
-                        out
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
+                            (u_ids, offsets, succs)
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
 
             if let Some((violated, u_id, step_opt)) = violation.lock().unwrap().take() {
                 return self.build_single_unsafe(
@@ -2128,28 +2198,48 @@ impl<'a> NativeEngine<'a> {
                 );
             }
 
-            // Phase 2: assign dense state IDs and append CSR edges cleanly in state-ID order.
+            // Phase 2: assign dense state IDs, check pure invariants only on newly discovered
+            // states, and append CSR edges cleanly in state-ID order.
             // Because `curr_ids` is strictly contiguous `[prev_len .. all_states.len())`,
             // `adj_offsets[u_id]` aligns 1-to-1 with `u_id`!
             let mut next_ids: Vec<u32> = Vec::new();
-            for chunk in expanded_chunks {
-                for (u_id, succs) in chunk {
+            for (u_ids, offsets, succs) in expanded_chunks {
+                for (i, &u_id) in u_ids.iter().enumerate() {
                     debug_assert_eq!(adj_offsets.len(), u_id as usize);
                     adj_offsets.push(adj_targets.len() as u32);
-                    for (act_id, next) in succs {
+                    let lo = offsets[i] as usize;
+                    let hi = offsets[i + 1] as usize;
+                    for &(act_id, ref next) in &succs[lo..hi] {
                         total_transitions += 1;
                         let s_idx = (hash_words(next.as_slice()) as usize) & (NUM_SHARDS - 1);
-                        let mut map = shards[s_idx].lock().unwrap();
-                        let v_id = if let Some(&existing) = map.get(&next) {
+                        let map = &mut shards[s_idx];
+                        let v_id = if let Some(&existing) = map.get(next) {
                             existing
                         } else {
+                            if let Some(violated) =
+                                self.check_state_invariant(next.as_slice(), &empty_inputs)
+                            {
+                                return self.build_single_unsafe(
+                                    violated,
+                                    u_id as usize,
+                                    Some((act_id as usize, next.clone())),
+                                    &all_states,
+                                    &parents,
+                                    all_states.len(),
+                                    total_transitions,
+                                    0,
+                                    t0,
+                                    mode_label,
+                                    false,
+                                );
+                            }
                             if all_states.len() >= opts.max_states {
                                 hit_limit = true;
                                 break;
                             }
                             let new_id = all_states.len() as u32;
                             map.insert(next.clone(), new_id);
-                            all_states.push(next);
+                            all_states.push(next.clone());
                             parents.push((u_id, act_id));
                             next_ids.push(new_id);
                             new_id
@@ -2620,7 +2710,7 @@ impl<'a> NativeEngine<'a> {
                     let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
                     transitions_fired += 1;
                     if let Some(violated) =
-                        self.check_transition_properties(curr_slice, next.as_slice(), &empty_inputs)
+                        self.check_action_properties(curr_slice, next.as_slice(), &empty_inputs)
                     {
                         return self.build_single_unsafe(
                             violated,
@@ -2637,6 +2727,23 @@ impl<'a> NativeEngine<'a> {
                         );
                     }
                     if visited.insert(next.clone()) {
+                        if let Some(violated) =
+                            self.check_state_invariant(next.as_slice(), &empty_inputs)
+                        {
+                            return self.build_single_unsafe(
+                                violated,
+                                curr_idx,
+                                Some((a_idx, next)),
+                                &states,
+                                &parents,
+                                visited.len(),
+                                transitions_fired,
+                                por_reductions,
+                                t0,
+                                mode_label,
+                                use_symmetry,
+                            );
+                        }
                         if visited.len() >= opts.max_states {
                             hit_limit = true;
                             break;
@@ -2655,7 +2762,7 @@ impl<'a> NativeEngine<'a> {
                     let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
                     transitions_fired += 1;
                     if let Some(violated) =
-                        self.check_transition_properties(curr_slice, next.as_slice(), &empty_inputs)
+                        self.check_action_properties(curr_slice, next.as_slice(), &empty_inputs)
                     {
                         return self.build_single_unsafe(
                             violated,
@@ -2677,6 +2784,23 @@ impl<'a> NativeEngine<'a> {
                         next
                     };
                     if visited.insert(key.clone()) {
+                        if let Some(violated) =
+                            self.check_state_invariant(key.as_slice(), &empty_inputs)
+                        {
+                            return self.build_single_unsafe(
+                                violated,
+                                curr_idx,
+                                Some((a_idx, key)),
+                                &states,
+                                &parents,
+                                visited.len(),
+                                transitions_fired,
+                                por_reductions,
+                                t0,
+                                mode_label,
+                                use_symmetry,
+                            );
+                        }
                         if visited.len() >= opts.max_states {
                             hit_limit = true;
                             break;
@@ -2893,7 +3017,7 @@ impl<'a> NativeEngine<'a> {
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                 local_trans += 1;
 
-                                if let Some(violated) = self.check_transition_properties(
+                                if let Some(violated) = self.check_action_properties(
                                     curr_slice,
                                     next.as_slice(),
                                     &empty_inputs,
@@ -2931,6 +3055,7 @@ impl<'a> NativeEngine<'a> {
                             }
 
                             if (offset & 63) == 63 {
+                                let prev_len = local_next.len();
                                 flush_shard_batches(
                                     &mut shard_batches,
                                     shards_ref,
@@ -2939,10 +3064,27 @@ impl<'a> NativeEngine<'a> {
                                     max_states,
                                     stop_ref,
                                 );
+                                for (st, parent_idx, act_id) in &local_next[prev_len..] {
+                                    if let Some(violated) =
+                                        self.check_state_invariant(st.as_slice(), &empty_inputs)
+                                    {
+                                        let mut guard = violation_ref.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some((
+                                                violated,
+                                                *parent_idx as usize,
+                                                Some((*act_id as usize, st.clone())),
+                                            ));
+                                        }
+                                        stop_ref.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
                             }
                         }
 
                         if !stop_ref.load(Ordering::Relaxed) {
+                            let prev_len = local_next.len();
                             flush_shard_batches(
                                 &mut shard_batches,
                                 shards_ref,
@@ -2951,6 +3093,22 @@ impl<'a> NativeEngine<'a> {
                                 max_states,
                                 stop_ref,
                             );
+                            for (st, parent_idx, act_id) in &local_next[prev_len..] {
+                                if let Some(violated) =
+                                    self.check_state_invariant(st.as_slice(), &empty_inputs)
+                                {
+                                    let mut guard = violation_ref.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some((
+                                            violated,
+                                            *parent_idx as usize,
+                                            Some((*act_id as usize, st.clone())),
+                                        ));
+                                    }
+                                    stop_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
                         }
                         total_trans_ref.fetch_add(local_trans, Ordering::Relaxed);
                         local_next
@@ -3975,10 +4133,13 @@ fn compile_action(act: &FlatAction, code: &mut Vec<Inst>) -> CompiledAction {
     }
 }
 
+type LowMemBatchEntry<S> = ((u64, u64), S, u32, u16);
+
 fn flush_low_mem_batches<S: StateWords, const N: usize>(
-    shard_batches: &mut [Vec<((u64, u64), S)>; N],
+    shard_batches: &mut [Vec<LowMemBatchEntry<S>>; N],
     shards: &[Mutex<FxHashSet<(u64, u64)>>],
     local_next: &mut Vec<S>,
+    newly_added: &mut Vec<(usize, u32, u16)>,
     total_states: &AtomicUsize,
     max_states: usize,
     stop_flag: &AtomicBool,
@@ -3993,9 +4154,11 @@ fn flush_low_mem_batches<S: StateWords, const N: usize>(
         }
         let mut set = shards[shard_id].lock().unwrap();
         let mut added = 0usize;
-        for (fp, st) in batch.drain(..) {
+        for (fp, st, parent_off, act_id) in batch.drain(..) {
             if set.insert(fp) {
+                let pos = local_next.len();
                 local_next.push(st);
+                newly_added.push((pos, parent_off, act_id));
                 added += 1;
             }
         }

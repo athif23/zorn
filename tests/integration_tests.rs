@@ -1895,3 +1895,136 @@ PROPERTY ClientsWillObtain
         ),
     }
 }
+
+#[test]
+fn test_dedup_first_invariants_and_action_props_all_bfs_modes() {
+    // Non-initial state invariant violation reachable at depth 3 (counter = 3 violates Inv)
+    // alongside a valid liveness property so the liveness BFS path is exercised too.
+    let tla = r#"
+---- MODULE DedupFirstCheck ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Inc == x < 3 /\ x' = x + 1
+Reset == x > 0 /\ x' = 0
+Next == Inc \/ Reset
+Spec == Init /\ [][Next]_vars /\ WF_vars(Inc)
+SafeInv == x <= 3
+BuggyInv == x < 3
+MonotonicProp == [][x' >= x]_vars
+AlwaysReachesZero == []<>(x = 0)
+====
+"#;
+    let cfg_buggy = "\
+SPECIFICATION Spec
+INVARIANT BuggyInv
+PROPERTY AlwaysReachesZero
+";
+    let flat_buggy = compile_inline(tla, cfg_buggy, 8);
+    let eng_buggy = NativeEngine::new(&flat_buggy);
+
+    // 1. Single-threaded BFS
+    match eng_buggy.check(&NativeOptions {
+        workers: 1,
+        check_liveness: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 4); // x=0 -> 1 -> 2 -> 3
+        }
+        other => panic!("Expected single BFS INVARIANT failure, got {:?}", other),
+    }
+
+    // 2. Parallel safety BFS
+    match eng_buggy.check(&NativeOptions {
+        workers: 4,
+        check_liveness: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 4);
+        }
+        other => panic!("Expected parallel BFS INVARIANT failure, got {:?}", other),
+    }
+
+    // 3. Low-mem BFS with shortest trace recovery
+    match eng_buggy.check(&NativeOptions {
+        workers: 4,
+        low_mem: true,
+        check_liveness: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 4);
+        }
+        other => panic!("Expected low-mem BFS INVARIANT failure, got {:?}", other),
+    }
+
+    // 4. Liveness BFS (must still catch safety invariant before Tarjan)
+    match eng_buggy.check(&NativeOptions {
+        workers: 4,
+        check_liveness: true,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 4);
+        }
+        other => panic!("Expected liveness BFS INVARIANT failure, got {:?}", other),
+    }
+
+    // 5. Action property on a transition back to an ALREADY VISITED state (x=1 -> x=0)
+    // must still be caught per-transition even though x=0 is already in visited!
+    let cfg_act = "\
+SPECIFICATION Spec
+INVARIANT SafeInv
+PROPERTY MonotonicProp
+";
+    let flat_act = compile_inline(tla, cfg_act, 8);
+    let eng_act = NativeEngine::new(&flat_act);
+    for (workers, low_mem) in [(1, false), (4, false), (4, true)] {
+        match eng_act.check(&NativeOptions {
+            workers,
+            low_mem,
+            check_liveness: false,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::Unsafe {
+                violated_property,
+                trace,
+                ..
+            } => {
+                assert!(
+                    violated_property.contains("MonotonicProp"),
+                    "Expected MonotonicProp violation, got {}",
+                    violated_property
+                );
+                assert_eq!(trace.len(), 3); // x=0 -> x=1 -> x=0
+            }
+            other => panic!(
+                "Expected action property failure (workers={}, low_mem={}), got {:?}",
+                workers, low_mem, other
+            ),
+        }
+    }
+}

@@ -25,16 +25,22 @@ fn print_usage() {
     eprintln!("  -config, --config <file>     Path to .cfg file (defaults to <spec>.cfg)");
     eprintln!("  --engine <native|ic3|auto>   Verification backend (default: native)");
     eprintln!("  -workers, --workers <N|auto> Worker threads for parallel BFS (default: 1)");
-    eprintln!("  --low-mem                    128-bit fingerprint-only BFS (~3x-4x less RAM)");
+    eprintln!("  --low-mem                    128-bit fingerprint BFS for safety (requires --no-liveness on liveness specs)");
     eprintln!("  --no-liveness                Skip temporal liveness checks (-lncheck off)");
     eprintln!("  -deadlock, --no-deadlock     Disable deadlock checking");
     eprintln!("  --no-por | --force-por       Disable or force Stubborn-Set POR");
     eprintln!("  --no-symmetry                Disable SYMMETRY canonicalization");
-    eprintln!("  --max-states <N>             Maximum states to explore in native BFS");
+    eprintln!("  --max-states <N|unlimited>   Max states in native BFS (default: 2000000; 0 or unlimited = no cap)");
     eprintln!("  --int-width <B>              Bit-width for integer variables (default: 64)");
     eprintln!("  --solver <bin>               External BTOR2 solver for ic3/auto (default: auto)");
     eprintln!("  -h, --help                   Show this help message");
     eprintln!("  -V, --version                Show version");
+    eprintln!();
+    eprintln!("Exit codes:");
+    eprintln!("  0  Verified safe (exhaustive or IC3 proof)");
+    eprintln!("  1  CLI, compile, or configuration error");
+    eprintln!("  2  Unsafe (counterexample found)");
+    eprintln!("  3  Inconclusive (stopped at --max-states limit or solver unknown)");
 }
 
 fn print_compile_error(err: &str, tla_path: &Path, cfg_path: &Path) {
@@ -126,14 +132,14 @@ fn report_native_outcome(outcome: NativeOutcome) -> i32 {
                 0.0
             };
             println!(
-                "[zorn] NO BUG FOUND (bounded {}) in {:.2} ms | {} states | {} transitions ({:.2}M trans/s) | tip: use --engine ic3 for unbounded proof",
+                "[zorn] INCONCLUSIVE (bounded {} stopped at {} states) in {:.2} ms | {} transitions ({:.2}M trans/s) | tip: pass --max-states unlimited (or 0) for exhaustive search, or --engine ic3",
                 stats.mode,
-                stats.elapsed_ms,
                 stats.states_explored,
+                stats.elapsed_ms,
                 stats.transitions_fired,
                 rate
             );
-            0
+            3
         }
         NativeOutcome::Unsafe {
             violated_property,
@@ -303,10 +309,15 @@ fn main() {
                     eprintln!("Error: missing count after --max-states");
                     process::exit(1);
                 }
-                native_opts.max_states = args[i].parse().unwrap_or_else(|_| {
-                    eprintln!("Error: invalid --max-states '{}'", args[i]);
-                    process::exit(1);
-                });
+                if args[i].eq_ignore_ascii_case("unlimited") {
+                    native_opts.max_states = usize::MAX;
+                } else {
+                    let parsed: usize = args[i].parse().unwrap_or_else(|_| {
+                        eprintln!("Error: invalid --max-states '{}'", args[i]);
+                        process::exit(1);
+                    });
+                    native_opts.max_states = if parsed == 0 { usize::MAX } else { parsed };
+                }
             }
             "--solver" => {
                 i += 1;
@@ -454,125 +465,148 @@ fn main() {
                 dest.display()
             );
         }
-        "check" => match engine_mode.as_str() {
-            "native" => {
-                let engine = NativeEngine::new(&flat);
-                let code = report_native_outcome(engine.check(&native_opts));
-                if code != 0 {
-                    process::exit(code);
-                }
+        "check" => {
+            if engine_mode != "ic3"
+                && native_opts.low_mem
+                && native_opts.check_liveness
+                && !flat.liveness_properties.is_empty()
+            {
+                eprintln!(
+                    "Error: --low-mem cannot verify temporal liveness ({} liveness property(ies) active). Re-run without --low-mem to check liveness, or pass --no-liveness to explicitly check safety only.",
+                    flat.liveness_properties.len()
+                );
+                process::exit(1);
             }
-            "ic3" => {
-                let tmp_path = env::temp_dir().join(format!("{}.btor2", flat.module_name));
-                if let Err(e) = fs::write(&tmp_path, &btor.text) {
-                    eprintln!("Failed to write temp BTOR2 '{}': {}", tmp_path.display(), e);
-                    process::exit(1);
-                }
-                let t1 = Instant::now();
-                let res = run_solver(&solver_bin, &tmp_path, &btor.state_symbols);
-                let code =
-                    report_ic3_outcome(&solver_bin, t1.elapsed().as_secs_f64() * 1000.0, res);
-                if code != 0 {
-                    process::exit(code);
-                }
+            if engine_mode != "ic3"
+                && !native_opts.check_liveness
+                && !flat.liveness_properties.is_empty()
+            {
+                println!(
+                    "[zorn] Note: skipped {} liveness property(ies) via --no-liveness",
+                    flat.liveness_properties.len()
+                );
             }
-            "auto" => {
-                // Use portfolio mode (Native + IC3 racing in parallel) only when a BTOR2 solver
-                // is installed and the spec is pure safety (BTOR2 checks state invariants).
-                let resolved_solver = if solver_bin == "auto" {
-                    detect_default_solver()
-                } else {
-                    Some(solver_bin.clone())
-                };
-                let can_use_ic3 = resolved_solver.is_some()
-                    && flat.init_properties.is_empty()
-                    && flat.action_properties.is_empty()
-                    && flat.liveness_properties.is_empty()
-                    && (!native_opts.check_deadlock || !flat.inputs.is_empty());
-
-                if !can_use_ic3 {
+            match engine_mode.as_str() {
+                "native" => {
                     let engine = NativeEngine::new(&flat);
                     let code = report_native_outcome(engine.check(&native_opts));
                     if code != 0 {
                         process::exit(code);
                     }
-                    return;
                 }
-
-                let solver_name = resolved_solver.unwrap();
-                let tmp_path = env::temp_dir().join(format!("{}.btor2", flat.module_name));
-                if let Err(e) = fs::write(&tmp_path, &btor.text) {
-                    eprintln!("Failed to write temp BTOR2 '{}': {}", tmp_path.display(), e);
-                    process::exit(1);
-                }
-
-                enum PortfolioMsg {
-                    Native(NativeOutcome),
-                    Ic3(f64, Result<CheckOutcome, String>),
-                }
-
-                let (tx, rx) = mpsc::channel::<PortfolioMsg>();
-                let tx_native = tx.clone();
-                let btor_symbols = btor.state_symbols.clone();
-                let solver_clone = solver_name.clone();
-                let tmp_clone = tmp_path.clone();
-
-                let ic3_handle = thread::spawn(move || {
-                    let t1 = Instant::now();
-                    let res = run_solver(&solver_clone, &tmp_clone, &btor_symbols);
-                    let _ = tx.send(PortfolioMsg::Ic3(t1.elapsed().as_secs_f64() * 1000.0, res));
-                });
-
-                thread::scope(|scope| {
-                    let flat_ref = &flat;
-                    let opts_copy = native_opts.clone();
-                    scope.spawn(move || {
-                        let engine = NativeEngine::new(flat_ref);
-                        let outcome = engine.check(&opts_copy);
-                        let _ = tx_native.send(PortfolioMsg::Native(outcome));
-                    });
-
-                    let mut bounded_native: Option<NativeOutcome> = None;
-                    let mut received = 0;
-                    while received < 2 {
-                        let Ok(msg) = rx.recv() else { break };
-                        received += 1;
-                        match msg {
-                            PortfolioMsg::Native(
-                                out @ (NativeOutcome::ExhaustiveSafe(_)
-                                | NativeOutcome::Unsafe { .. }),
-                            ) => {
-                                let code = report_native_outcome(out);
-                                process::exit(code);
-                            }
-                            PortfolioMsg::Native(bounded @ NativeOutcome::BoundedSafe(_)) => {
-                                bounded_native = Some(bounded);
-                            }
-                            PortfolioMsg::Ic3(
-                                ms,
-                                Ok(out @ (CheckOutcome::Safe | CheckOutcome::Unsafe { .. })),
-                            ) => {
-                                let code = report_ic3_outcome(&solver_name, ms, Ok(out));
-                                process::exit(code);
-                            }
-                            PortfolioMsg::Ic3(_, _) => {}
-                        }
+                "ic3" => {
+                    let tmp_path = env::temp_dir().join(format!("{}.btor2", flat.module_name));
+                    if let Err(e) = fs::write(&tmp_path, &btor.text) {
+                        eprintln!("Failed to write temp BTOR2 '{}': {}", tmp_path.display(), e);
+                        process::exit(1);
                     }
-                    if let Some(bounded) = bounded_native {
-                        let code = report_native_outcome(bounded);
+                    let t1 = Instant::now();
+                    let res = run_solver(&solver_bin, &tmp_path, &btor.state_symbols);
+                    let code =
+                        report_ic3_outcome(&solver_bin, t1.elapsed().as_secs_f64() * 1000.0, res);
+                    if code != 0 {
                         process::exit(code);
                     }
-                });
-                let _ = ic3_handle.join();
+                }
+                "auto" => {
+                    // Use portfolio mode (Native + IC3 racing in parallel) only when a BTOR2 solver
+                    // is installed and the spec is pure safety (BTOR2 checks state invariants).
+                    let resolved_solver = if solver_bin == "auto" {
+                        detect_default_solver()
+                    } else {
+                        Some(solver_bin.clone())
+                    };
+                    let can_use_ic3 = resolved_solver.is_some()
+                        && flat.init_properties.is_empty()
+                        && flat.action_properties.is_empty()
+                        && flat.liveness_properties.is_empty()
+                        && (!native_opts.check_deadlock || !flat.inputs.is_empty());
+
+                    if !can_use_ic3 {
+                        let engine = NativeEngine::new(&flat);
+                        let code = report_native_outcome(engine.check(&native_opts));
+                        if code != 0 {
+                            process::exit(code);
+                        }
+                        return;
+                    }
+
+                    let solver_name = resolved_solver.unwrap();
+                    let tmp_path = env::temp_dir().join(format!("{}.btor2", flat.module_name));
+                    if let Err(e) = fs::write(&tmp_path, &btor.text) {
+                        eprintln!("Failed to write temp BTOR2 '{}': {}", tmp_path.display(), e);
+                        process::exit(1);
+                    }
+
+                    enum PortfolioMsg {
+                        Native(NativeOutcome),
+                        Ic3(f64, Result<CheckOutcome, String>),
+                    }
+
+                    let (tx, rx) = mpsc::channel::<PortfolioMsg>();
+                    let tx_native = tx.clone();
+                    let btor_symbols = btor.state_symbols.clone();
+                    let solver_clone = solver_name.clone();
+                    let tmp_clone = tmp_path.clone();
+
+                    let ic3_handle = thread::spawn(move || {
+                        let t1 = Instant::now();
+                        let res = run_solver(&solver_clone, &tmp_clone, &btor_symbols);
+                        let _ =
+                            tx.send(PortfolioMsg::Ic3(t1.elapsed().as_secs_f64() * 1000.0, res));
+                    });
+
+                    thread::scope(|scope| {
+                        let flat_ref = &flat;
+                        let opts_copy = native_opts.clone();
+                        scope.spawn(move || {
+                            let engine = NativeEngine::new(flat_ref);
+                            let outcome = engine.check(&opts_copy);
+                            let _ = tx_native.send(PortfolioMsg::Native(outcome));
+                        });
+
+                        let mut bounded_native: Option<NativeOutcome> = None;
+                        let mut received = 0;
+                        while received < 2 {
+                            let Ok(msg) = rx.recv() else { break };
+                            received += 1;
+                            match msg {
+                                PortfolioMsg::Native(
+                                    out @ (NativeOutcome::ExhaustiveSafe(_)
+                                    | NativeOutcome::Unsafe { .. }),
+                                ) => {
+                                    let code = report_native_outcome(out);
+                                    process::exit(code);
+                                }
+                                PortfolioMsg::Native(bounded @ NativeOutcome::BoundedSafe(_)) => {
+                                    bounded_native = Some(bounded);
+                                }
+                                PortfolioMsg::Ic3(
+                                    ms,
+                                    Ok(out @ (CheckOutcome::Safe | CheckOutcome::Unsafe { .. })),
+                                ) => {
+                                    let code = report_ic3_outcome(&solver_name, ms, Ok(out));
+                                    process::exit(code);
+                                }
+                                PortfolioMsg::Ic3(_, _) => {}
+                            }
+                        }
+                        if let Some(bounded) = bounded_native {
+                            let code = report_native_outcome(bounded);
+                            process::exit(code);
+                        }
+                    });
+                    let _ = ic3_handle.join();
+                }
+                other => {
+                    eprintln!(
+                        "Unknown engine '{}'. Use 'native', 'ic3', or 'auto'.",
+                        other
+                    );
+                    process::exit(1);
+                }
             }
-            other => {
-                eprintln!(
-                    "Unknown engine '{}'. Use 'native', 'ic3', or 'auto'.",
-                    other
-                );
-                process::exit(1);
-            }
-        },
+        }
         _ => {
             eprintln!("Unknown command '{}'", cmd);
             print_usage();

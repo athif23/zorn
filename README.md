@@ -52,7 +52,7 @@ zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-widt
 zorn check benchmarks/specs/DiningPhilosophers.tla benchmarks/specs/DiningPhilosophers_N11.cfg --int-width 8 -workers auto
 
 # Low-RAM fingerprint-only mode (31 MB RAM for 786,942 states / 26.5M transitions in ~0.50 s)
-zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto --low-mem
+zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto --low-mem --no-liveness
 
 # Buggy spec (prints shortest TLA+ counterexample trace)
 zorn check examples/bank_transfer_buggy.tla examples/bank_transfer_buggy.cfg
@@ -73,7 +73,7 @@ zorn compile examples/two_phase_commit.tla examples/two_phase_commit.cfg -o two_
 ### CLI Reference
 
 ```text
-zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3|auto] [-workers N|auto] [--low-mem] [--no-liveness] [--no-deadlock|-deadlock] [--no-por|--force-por] [--no-symmetry] [--max-states N] [--int-width B] [--solver <bin>]
+zorn check   <spec.tla> [<spec.cfg>] [-config <file>] [--engine native|ic3|auto] [-workers N|auto] [--low-mem] [--no-liveness] [--no-deadlock|-deadlock] [--no-por|--force-por] [--no-symmetry] [--max-states N|unlimited] [--int-width B] [--solver <bin>]
 zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 ```
 

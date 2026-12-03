@@ -37,6 +37,6 @@ RunBench "TwoPhaseCommit 7-RM" "check examples\two_phase_commit.tla $specs\two_p
 RunBench "TwoPhaseCommit 7-RM (low-mem)" "check examples\two_phase_commit.tla $specs\two_phase_commit_7rm.cfg -workers 8 --low-mem"
 RunBench "EWD840 N=7 (WF liveness)" "check $specs\EWD840.tla $specs\EWD840_N7.cfg --int-width 8 -workers 8"
 RunBench "EWD840 N=8 (WF liveness)" "check $specs\EWD840.tla $specs\EWD840_N8.cfg --int-width 8 -workers 8"
-RunBench "EWD840 N=8 (low-mem safety)" "check $specs\EWD840.tla $specs\EWD840_N8.cfg --int-width 8 -workers 8 --low-mem"
+RunBench "EWD840 N=8 (low-mem safety)" "check $specs\EWD840.tla $specs\EWD840_N8.cfg --int-width 8 -workers 8 --low-mem --no-liveness"
 RunBench "DiningPhilosophers N=9 (9 SF)" "check $specs\DiningPhilosophers.tla $specs\DiningPhilosophers_N9.cfg --int-width 8 -workers 8"
 RunBench "DiningPhilosophers N=11 (11 SF)" "check $specs\DiningPhilosophers.tla $specs\DiningPhilosophers_N11.cfg --int-width 8 -workers 8"

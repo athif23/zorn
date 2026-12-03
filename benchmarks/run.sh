@@ -26,7 +26,7 @@ echo "=== EWD840 N=8 (786,942 states + WF liveness) ==="
 "$ZORN" check "$SPECS/EWD840.tla" "$SPECS/EWD840_N8.cfg" --int-width 8 -workers auto
 
 echo "=== EWD840 N=8 (--low-mem safety) ==="
-"$ZORN" check "$SPECS/EWD840.tla" "$SPECS/EWD840_N8.cfg" --int-width 8 -workers auto --low-mem
+"$ZORN" check "$SPECS/EWD840.tla" "$SPECS/EWD840_N8.cfg" --int-width 8 -workers auto --low-mem --no-liveness
 
 echo "=== DiningPhilosophers N=9 (1,332 states + 9 SF liveness) ==="
 "$ZORN" check "$SPECS/DiningPhilosophers.tla" "$SPECS/DiningPhilosophers_N9.cfg" --int-width 8 -workers auto

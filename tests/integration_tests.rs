@@ -3227,3 +3227,142 @@ INVARIANT Inv
         "ENABLED over dynamic symbolic existential input must fail closed, got Ok"
     );
 }
+
+#[test]
+fn test_cli_exit_codes_bounded_unlimited_and_low_mem_liveness_guard() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_zorn");
+
+    // 1. Exhaustive safe -> exit 0.
+    let ok = Command::new(bin)
+        .args([
+            "check",
+            "benchmarks/specs/Peterson.tla",
+            "benchmarks/specs/Peterson_NoRef.cfg",
+            "--int-width",
+            "8",
+        ])
+        .output()
+        .expect("run zorn safe");
+    assert_eq!(ok.status.code(), Some(0), "expected exit 0 for safe spec");
+
+    // 2. Unsafe counterexample -> exit 2 (clean POSIX non-negative code).
+    let unsafe_out = Command::new(bin)
+        .args([
+            "check",
+            "examples/bank_transfer_buggy.tla",
+            "examples/bank_transfer_buggy.cfg",
+        ])
+        .output()
+        .expect("run zorn unsafe");
+    assert_eq!(
+        unsafe_out.status.code(),
+        Some(2),
+        "expected exit 2 for unsafe spec"
+    );
+
+    // 3. Truncated run (--max-states 10 on 42-state Peterson) -> exit 3 (INCONCLUSIVE).
+    let bounded = Command::new(bin)
+        .args([
+            "check",
+            "benchmarks/specs/Peterson.tla",
+            "benchmarks/specs/Peterson_NoRef.cfg",
+            "--int-width",
+            "8",
+            "--max-states",
+            "10",
+        ])
+        .output()
+        .expect("run zorn bounded");
+    assert_eq!(
+        bounded.status.code(),
+        Some(3),
+        "expected exit 3 for truncated bounded search"
+    );
+    let bounded_stdout = String::from_utf8_lossy(&bounded.stdout);
+    assert!(
+        bounded_stdout.contains("INCONCLUSIVE"),
+        "expected INCONCLUSIVE output, got: {}",
+        bounded_stdout
+    );
+
+    // 4. --max-states 0 and --max-states unlimited both run exhaustively -> exit 0.
+    for flag in ["0", "unlimited"] {
+        let unlim = Command::new(bin)
+            .args([
+                "check",
+                "benchmarks/specs/Peterson.tla",
+                "benchmarks/specs/Peterson_NoRef.cfg",
+                "--int-width",
+                "8",
+                "--max-states",
+                flag,
+            ])
+            .output()
+            .expect("run zorn unlimited");
+        assert_eq!(
+            unlim.status.code(),
+            Some(0),
+            "expected exit 0 for --max-states {}",
+            flag
+        );
+        let s = String::from_utf8_lossy(&unlim.stdout);
+        assert!(
+            s.contains("42 states"),
+            "expected exhaustive 42 states for --max-states {}, got: {}",
+            flag,
+            s
+        );
+    }
+
+    // 5. --low-mem on a spec with temporal liveness MUST fail closed (exit 1)
+    // unless --no-liveness is explicitly passed.
+    let low_mem_reject = Command::new(bin)
+        .args([
+            "check",
+            "benchmarks/specs/EWD840.tla",
+            "benchmarks/specs/EWD840.cfg",
+            "--int-width",
+            "8",
+            "--low-mem",
+        ])
+        .output()
+        .expect("run zorn low-mem with liveness");
+    assert_eq!(
+        low_mem_reject.status.code(),
+        Some(1),
+        "expected exit 1 when --low-mem is combined with active liveness"
+    );
+    let stderr = String::from_utf8_lossy(&low_mem_reject.stderr);
+    assert!(
+        stderr.contains("--no-liveness"),
+        "expected helpful --no-liveness hint in stderr, got: {}",
+        stderr
+    );
+
+    // 6. --low-mem --no-liveness explicitly skips liveness and verifies safety -> exit 0.
+    let low_mem_ok = Command::new(bin)
+        .args([
+            "check",
+            "benchmarks/specs/EWD840.tla",
+            "benchmarks/specs/EWD840.cfg",
+            "--int-width",
+            "8",
+            "--low-mem",
+            "--no-liveness",
+        ])
+        .output()
+        .expect("run zorn low-mem with --no-liveness");
+    assert_eq!(
+        low_mem_ok.status.code(),
+        Some(0),
+        "expected exit 0 for --low-mem --no-liveness"
+    );
+    let ok_stdout = String::from_utf8_lossy(&low_mem_ok.stdout);
+    assert!(
+        ok_stdout.contains("--no-liveness"),
+        "expected explicit liveness-skipped note, got: {}",
+        ok_stdout
+    );
+}

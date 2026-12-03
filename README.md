@@ -79,6 +79,8 @@ zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 
 ## How Zorn Works (and Why It's Fast)
 
+![One Flat-IR, Two Verification Engines](docs/images/zorn-architecture.png)
+
 Standard TLA+ is untyped mathematical set theory, so traditional model checkers allocate heap objects, hash maps, and dynamic sets on every single state and transition. Compiling a statically-typed subset of TLA+ into fixed-size representations is not a new idea (tools like **IronTLA** and **Warpspec** take a similar approach, and **Apalache** infers static types for SMT). Zorn builds on that insight with a focus on **millisecond compile times, zero external dependencies, full fairness/symmetry support, and optional unbounded hardware proofs**:
 
 1. **Automatic fixed-size state packing (no type annotations):** Zorn analyzes your `Init`, `CONSTANTS`, and `TypeOK` at compile time to figure out the exact number of bits each variable needs. Instead of heap-allocated maps and sets, an entire protocol state is packed into one or a few 64-bit integers (much like a compact C struct or hardware register). This eliminates per-state heap allocation and typically cuts memory usage by 10x to 100x.
@@ -91,7 +93,9 @@ Standard TLA+ is untyped mathematical set theory, so traditional model checkers 
 
 ## Benchmarks
 
-All models below use unmodified standard `.tla` specifications (from [`tlaplus/Examples`](https://github.com/tlaplus/Examples) and `examples/`; see [benchmarks/README.md](benchmarks/README.md) to reproduce). Every run was verified for **exact distinct state and transition parity** across tools (8 workers):
+![Zorn 0.3 Speed Benchmark](docs/images/zorn-speed.png)
+
+All models below use unmodified standard `.tla` specifications (from [`tlaplus/Examples`](https://github.com/tlaplus/Examples) and `examples/`; see [benchmarks/README.md](benchmarks/README.md) for full results, bit-packing memory breakdowns, and reproduction scripts). Every run was verified for **exact distinct state and transition parity** across tools (8 workers):
 
 | Benchmark (8 workers) | States / Transitions | **Zorn 0.3** (Wall / Peak RAM) | `everystate` 0.4.6 (Wall / Peak RAM) | TLC 2.19 (Wall / Peak RAM) |
 |---|---:|---|---|---|
@@ -136,7 +140,7 @@ See [COMPARISON.md](COMPARISON.md) for a full tool-by-tool breakdown against **T
 - [ARCHITECTURE.md](ARCHITECTURE.md): deep-dive on Zorn's 5-stage compiler and engine internals
 - [benchmarks/README.md](benchmarks/README.md): benchmark specs and reproduction scripts
 - [CONTRIBUTING.md](CONTRIBUTING.md): local checks and Conventional Commits guide
-- [LICENSE](LICENSE): MIT
+- [LICENSE](LICENSE): Apache-2.0 (see [NOTICE](NOTICE))
 
 ## Tested Environment
 

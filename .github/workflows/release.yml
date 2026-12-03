@@ -42,7 +42,7 @@ jobs:
             stage="zorn-${GITHUB_REF_NAME}-${target}"
             rm -rf "$stage"
             mkdir -p "$stage"
-            cp "target/${target}/release/zorn" LICENSE README.md "$stage/"
+            cp "target/${target}/release/zorn" LICENSE NOTICE README.md "$stage/"
             tar -czf "out/${stage}.tar.gz" "$stage"
           done
       - name: Build and package (Windows)
@@ -57,7 +57,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $stage = "zorn-$env:GITHUB_REF_NAME-$target"
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
-            Copy-Item "target/$target/release/zorn.exe", "LICENSE", "README.md" $stage
+            Copy-Item "target/$target/release/zorn.exe", "LICENSE", "NOTICE", "README.md" $stage
             Compress-Archive -Force -Path $stage -DestinationPath "out/$stage.zip"
           }
       - uses: actions/upload-artifact@v7

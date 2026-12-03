@@ -1,0 +1,9 @@
+Zorn
+Copyright 2026 Muhammad Athif Humam
+
+This product includes software developed by Muhammad Athif Humam
+(https://github.com/athif23/zorn).
+
+Benchmark specifications under benchmarks/specs/ are unmodified files from
+tlaplus/Examples (https://github.com/tlaplus/Examples), licensed under the
+MIT License.

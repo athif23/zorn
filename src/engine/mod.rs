@@ -149,9 +149,24 @@ enum FastUpdate {
 
 #[derive(Debug, Clone)]
 struct CompiledAction {
+    always_false: bool,
+    /// Word-0 fused bitmask guard: `(state[0] & w0_guard_mask) == w0_guard_expected`.
+    w0_guard_mask: u64,
+    w0_guard_expected: u64,
+    /// Fused bitmask guards on words >= 1: `(word_idx, mask, expected)`.
+    extra_word_eq: Vec<(u16, u64, u64)>,
+    /// Individual scalar equalities kept for bucket-var selection.
     fast_eq: Vec<(u16, u64)>,
+    /// Individual atomic word bitmask conjuncts kept for shared GuardGroup partitioning.
+    atomic_bit_guards: Vec<(u16, u64, u64)>,
     fast_neq: Vec<(u16, u64)>,
     guard_prog: ProgSlice,
+    /// Word-0 fused constant/bitset update: `dst[0] = (src[0] & w0_clear_mask) | w0_set_bits`.
+    w0_clear_mask: u64,
+    w0_set_bits: u64,
+    /// Fused constant/bitset updates on words >= 1: `(word_idx, clear_mask, set_bits)`.
+    extra_word_updates: Vec<(u16, u64, u64)>,
+    /// Remaining non-fused updates (CopyVar, AddConst, SubConst, Prog).
     updates: Vec<(u16, FastUpdate)>,
 }
 
@@ -162,10 +177,22 @@ struct CompiledLiveness {
 }
 
 #[derive(Debug, Clone)]
-struct DispatchTable {
-    var_id: u16,
+struct GuardGroup {
+    word_idx: u16,
+    mask: u64,
+    expected: u64,
+    /// Actions whose entire guard is satisfied once `(state[word_idx] & mask) == expected`.
+    always_enabled: Vec<usize>,
+    /// Actions sharing this guard that still have additional guard conditions.
+    checked: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct ActionDispatch {
+    bucket_var: Option<u16>,
     buckets: Vec<Vec<usize>>,
-    fallback: Vec<usize>,
+    groups: Vec<GuardGroup>,
+    ungrouped: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -623,8 +650,7 @@ pub struct NativeEngine<'a> {
     packed_bits: u32,
     code: Vec<Inst>,
     actions: Vec<CompiledAction>,
-    all_actions: Vec<usize>,
-    dispatch: Option<DispatchTable>,
+    dispatch: ActionDispatch,
     inv_prog: ProgSlice,
     init_prop_progs: Vec<(String, ProgSlice)>,
     action_prop_progs: Vec<(String, ProgSlice)>,
@@ -661,7 +687,7 @@ impl<'a> NativeEngine<'a> {
         let compiled_actions: Vec<CompiledAction> = sys
             .actions
             .iter()
-            .map(|act| compile_action(act, &mut code))
+            .map(|act| compile_action(act, &slots, &mut code))
             .collect();
 
         let wf_groups: Vec<Vec<CompiledAction>> = sys
@@ -670,7 +696,7 @@ impl<'a> NativeEngine<'a> {
             .map(|g| {
                 g.actions
                     .iter()
-                    .map(|act| compile_action(act, &mut code))
+                    .map(|act| compile_action(act, &slots, &mut code))
                     .collect()
             })
             .collect();
@@ -681,7 +707,7 @@ impl<'a> NativeEngine<'a> {
             .map(|g| {
                 g.actions
                     .iter()
-                    .map(|act| compile_action(act, &mut code))
+                    .map(|act| compile_action(act, &slots, &mut code))
                     .collect()
             })
             .collect();
@@ -704,8 +730,7 @@ impl<'a> NativeEngine<'a> {
             })
             .collect();
 
-        let dispatch = build_dispatch_table(sys, &slots, &compiled_actions);
-        let all_actions: Vec<usize> = (0..sys.actions.len()).collect();
+        let dispatch = build_action_dispatch(&slots, &compiled_actions);
 
         let mut inv_vars = BTreeSet::new();
         sys.invariant.collect_reads(&mut inv_vars);
@@ -801,7 +826,6 @@ impl<'a> NativeEngine<'a> {
             packed_bits,
             code,
             actions: compiled_actions,
-            all_actions,
             dispatch,
             inv_prog,
             init_prop_progs,
@@ -1239,18 +1263,15 @@ impl<'a> NativeEngine<'a> {
 
         for target_canon in &canon_chain[1..] {
             let curr_slice = curr.as_slice();
-            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
             let mut matched = None;
-            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                    continue;
-                }
+            self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                 let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
                 if self.canonicalize_state(&next) == *target_canon {
                     matched = Some((a_idx, next));
-                    break;
+                    return false;
                 }
-            }
+                true
+            });
             let Some((a_idx, next)) = matched else {
                 // Fallback should never happen for a sound symmetric spec.
                 trace.push((
@@ -1269,11 +1290,7 @@ impl<'a> NativeEngine<'a> {
 
         if !is_deadlock {
             let curr_slice = curr.as_slice();
-            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
-            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                    continue;
-                }
+            self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                 let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
                 if self
                     .check_transition_properties(curr_slice, next.as_slice(), &empty_inputs)
@@ -1284,9 +1301,10 @@ impl<'a> NativeEngine<'a> {
                         Some(self.sys.actions[a_idx].name.clone()),
                         self.decode_state(next.as_slice()),
                     ));
-                    break;
+                    return false;
                 }
-            }
+                true
+            });
         }
 
         trace
@@ -1481,14 +1499,21 @@ impl<'a> NativeEngine<'a> {
         state: &[u64],
         inputs: &[u64],
     ) -> bool {
-        for &(var_id, expected) in &act.fast_eq {
-            if self.get_var_slice(state, var_id as usize) != expected {
-                return false;
+        if act.always_false || (state[0] & act.w0_guard_mask) != act.w0_guard_expected {
+            return false;
+        }
+        if !act.extra_word_eq.is_empty() {
+            for &(word_idx, mask, expected) in &act.extra_word_eq {
+                if (state[word_idx as usize] & mask) != expected {
+                    return false;
+                }
             }
         }
-        for &(var_id, forbidden) in &act.fast_neq {
-            if self.get_var_slice(state, var_id as usize) == forbidden {
-                return false;
+        if !act.fast_neq.is_empty() {
+            for &(var_id, forbidden) in &act.fast_neq {
+                if self.get_var_slice(state, var_id as usize) == forbidden {
+                    return false;
+                }
             }
         }
         if act.guard_prog.is_empty() {
@@ -1503,6 +1528,55 @@ impl<'a> NativeEngine<'a> {
         self.is_compiled_action_enabled(&self.actions[act_idx], state, inputs)
     }
 
+    #[inline(always)]
+    fn is_action_enabled_u64(&self, act: &CompiledAction, w0: u64) -> bool {
+        if act.always_false || (w0 & act.w0_guard_mask) != act.w0_guard_expected {
+            return false;
+        }
+        if !act.fast_neq.is_empty() {
+            for &(var_id, forbidden) in &act.fast_neq {
+                let slot = self.slots[var_id as usize];
+                if ((w0 >> slot.shift) & slot.mask) == forbidden {
+                    return false;
+                }
+            }
+        }
+        if act.guard_prog.is_empty() {
+            true
+        } else {
+            self.eval_prog(act.guard_prog, &[w0], None, &[]) != 0
+        }
+    }
+
+    #[inline(always)]
+    fn apply_action_u64(&self, act: &CompiledAction, w0: u64) -> u64 {
+        let mut dst = (w0 & act.w0_clear_mask) | act.w0_set_bits;
+        if !act.updates.is_empty() {
+            let src = [w0];
+            for &(var_id, update) in &act.updates {
+                let val = match update {
+                    FastUpdate::Const(c) => c,
+                    FastUpdate::CopyVar(v) => {
+                        let s = self.slots[v as usize];
+                        (w0 >> s.shift) & s.mask
+                    }
+                    FastUpdate::AddConst { var, delta, mask } => {
+                        let s = self.slots[var as usize];
+                        ((w0 >> s.shift) & s.mask).wrapping_add(delta) & mask
+                    }
+                    FastUpdate::SubConst { var, delta, mask } => {
+                        let s = self.slots[var as usize];
+                        ((w0 >> s.shift) & s.mask).wrapping_sub(delta) & mask
+                    }
+                    FastUpdate::Prog(prog) => self.eval_prog(prog, &src, None, &[]),
+                };
+                let slot = self.slots[var_id as usize];
+                dst = (dst & slot.clear_mask) | ((val & slot.mask) << slot.shift);
+            }
+        }
+        dst
+    }
+
     #[inline]
     fn apply_compiled_action<S: StateWords>(
         &self,
@@ -1513,19 +1587,28 @@ impl<'a> NativeEngine<'a> {
         let mut next = state.clone();
         let src = state.as_slice();
         let dst = next.as_mut_slice();
-        for &(var_id, update) in &act.updates {
-            let val = match update {
-                FastUpdate::Const(c) => c,
-                FastUpdate::CopyVar(v) => self.get_var_slice(src, v as usize),
-                FastUpdate::AddConst { var, delta, mask } => {
-                    self.get_var_slice(src, var as usize).wrapping_add(delta) & mask
-                }
-                FastUpdate::SubConst { var, delta, mask } => {
-                    self.get_var_slice(src, var as usize).wrapping_sub(delta) & mask
-                }
-                FastUpdate::Prog(prog) => self.eval_prog(prog, src, None, inputs),
-            };
-            self.set_var_slice(dst, var_id as usize, val);
+        dst[0] = (dst[0] & act.w0_clear_mask) | act.w0_set_bits;
+        if !act.extra_word_updates.is_empty() {
+            for &(word_idx, clear_mask, set_bits) in &act.extra_word_updates {
+                let w = &mut dst[word_idx as usize];
+                *w = (*w & clear_mask) | set_bits;
+            }
+        }
+        if !act.updates.is_empty() {
+            for &(var_id, update) in &act.updates {
+                let val = match update {
+                    FastUpdate::Const(c) => c,
+                    FastUpdate::CopyVar(v) => self.get_var_slice(src, v as usize),
+                    FastUpdate::AddConst { var, delta, mask } => {
+                        self.get_var_slice(src, var as usize).wrapping_add(delta) & mask
+                    }
+                    FastUpdate::SubConst { var, delta, mask } => {
+                        self.get_var_slice(src, var as usize).wrapping_sub(delta) & mask
+                    }
+                    FastUpdate::Prog(prog) => self.eval_prog(prog, src, None, inputs),
+                };
+                self.set_var_slice(dst, var_id as usize, val);
+            }
         }
         next
     }
@@ -1693,14 +1776,97 @@ impl<'a> NativeEngine<'a> {
             .collect()
     }
 
+    /// Calls `f(a_idx)` for every enabled action on `state`; stops early if `f` returns `false`.
     #[inline]
-    fn candidate_actions(&self, state: &[u64]) -> (&[usize], &[usize]) {
-        if let Some(ref d) = self.dispatch {
-            let val = self.get_var_slice(state, d.var_id as usize) as usize;
-            let bucket = d.buckets.get(val).map(|v| v.as_slice()).unwrap_or(&[]);
-            (bucket, d.fallback.as_slice())
-        } else {
-            (self.all_actions.as_slice(), &[])
+    fn for_each_enabled_action<F>(&self, state: &[u64], inputs: &[u64], mut f: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
+        if let Some(var_id) = self.dispatch.bucket_var {
+            let val = self.get_var_slice(state, var_id as usize) as usize;
+            if let Some(bucket) = self.dispatch.buckets.get(val) {
+                for &a_idx in bucket {
+                    if self.is_compiled_action_enabled(&self.actions[a_idx], state, inputs)
+                        && !f(a_idx)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        for group in &self.dispatch.groups {
+            if (state[group.word_idx as usize] & group.mask) != group.expected {
+                continue;
+            }
+            for &a_idx in &group.always_enabled {
+                if !f(a_idx) {
+                    return;
+                }
+            }
+            for &a_idx in &group.checked {
+                if self.is_compiled_action_enabled(&self.actions[a_idx], state, inputs) && !f(a_idx)
+                {
+                    return;
+                }
+            }
+        }
+        for &a_idx in &self.dispatch.ungrouped {
+            if self.is_compiled_action_enabled(&self.actions[a_idx], state, inputs) && !f(a_idx) {
+                return;
+            }
+        }
+    }
+
+    /// Ultra-fast 1-word (`<= 63`-bit) enabled-action visitor: skips disabled GuardGroups in
+    /// 1 bitmask test and applies fused constant/bitset updates in 2 instructions.
+    #[inline]
+    fn for_each_enabled_u64<F>(&self, w0: u64, mut f: F)
+    where
+        F: FnMut(usize, u64) -> bool,
+    {
+        if let Some(var_id) = self.dispatch.bucket_var {
+            let slot = self.slots[var_id as usize];
+            let val = ((w0 >> slot.shift) & slot.mask) as usize;
+            if let Some(bucket) = self.dispatch.buckets.get(val) {
+                for &a_idx in bucket {
+                    let act = &self.actions[a_idx];
+                    if self.is_action_enabled_u64(act, w0) {
+                        let next_w = self.apply_action_u64(act, w0);
+                        if !f(a_idx, next_w) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        for group in &self.dispatch.groups {
+            if (w0 & group.mask) != group.expected {
+                continue;
+            }
+            for &a_idx in &group.always_enabled {
+                let next_w = self.apply_action_u64(&self.actions[a_idx], w0);
+                if !f(a_idx, next_w) {
+                    return;
+                }
+            }
+            for &a_idx in &group.checked {
+                let act = &self.actions[a_idx];
+                if self.is_action_enabled_u64(act, w0) {
+                    let next_w = self.apply_action_u64(act, w0);
+                    if !f(a_idx, next_w) {
+                        return;
+                    }
+                }
+            }
+        }
+        for &a_idx in &self.dispatch.ungrouped {
+            let act = &self.actions[a_idx];
+            if self.is_action_enabled_u64(act, w0) {
+                let next_w = self.apply_action_u64(act, w0);
+                if !f(a_idx, next_w) {
+                    return;
+                }
+            }
         }
     }
 
@@ -1871,13 +2037,9 @@ impl<'a> NativeEngine<'a> {
                                 break;
                             }
                             let curr_slice = curr.as_slice();
-                            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
                             let mut had_enabled = false;
 
-                            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                                    continue;
-                                }
+                            self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                                 had_enabled = true;
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                 local_trans += 1;
@@ -1893,7 +2055,7 @@ impl<'a> NativeEngine<'a> {
                                             Some((violated, curr.clone(), Some((a_idx, next))));
                                     }
                                     stop_ref.store(true, Ordering::Relaxed);
-                                    break;
+                                    return false;
                                 }
 
                                 let key = if use_symmetry {
@@ -1909,7 +2071,8 @@ impl<'a> NativeEngine<'a> {
                                     offset as u32,
                                     a_idx as u16,
                                 ));
-                            }
+                                true
+                            });
 
                             if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
                                 let mut guard = violation_ref.lock().unwrap();
@@ -2132,13 +2295,9 @@ impl<'a> NativeEngine<'a> {
                                 }
                                 let curr = &states_ref[u_id as usize];
                                 let curr_slice = curr.as_slice();
-                                let (cand_a, cand_b) = self.candidate_actions(curr_slice);
                                 let start_succ = succs.len();
 
-                                for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                                    if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                                        continue;
-                                    }
+                                self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                                     let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                     if let Some(violated) = self.check_action_properties(
                                         curr_slice,
@@ -2150,10 +2309,11 @@ impl<'a> NativeEngine<'a> {
                                             *guard = Some((violated, u_id, Some((a_idx, next))));
                                         }
                                         stop_ref.store(true, Ordering::Relaxed);
-                                        break;
+                                        return false;
                                     }
                                     succs.push((a_idx as u16, next));
-                                }
+                                    true
+                                });
                                 if check_deadlock
                                     && succs.len() == start_succ
                                     && !stop_ref.load(Ordering::Relaxed)
@@ -2663,17 +2823,15 @@ impl<'a> NativeEngine<'a> {
             head += 1;
             let curr = states[curr_idx].clone();
             let curr_slice = curr.as_slice();
-            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
 
             if use_por {
                 enabled.clear();
                 enabled_mask.fill(false);
-                for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                    if self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                        enabled.push(a_idx);
-                        enabled_mask[a_idx] = true;
-                    }
-                }
+                self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
+                    enabled.push(a_idx);
+                    enabled_mask[a_idx] = true;
+                    true
+                });
                 if opts.check_deadlock && enabled.is_empty() {
                     return self.build_single_unsafe(
                         "DEADLOCK".to_string(),
@@ -2746,29 +2904,16 @@ impl<'a> NativeEngine<'a> {
                 }
             } else {
                 let mut had_enabled = false;
-                for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                    if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                        continue;
-                    }
+                let mut found_unsafe: Option<(String, usize, S)> = None;
+                self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                     had_enabled = true;
                     let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
                     transitions_fired += 1;
                     if let Some(violated) =
                         self.check_action_properties(curr_slice, next.as_slice(), &empty_inputs)
                     {
-                        return self.build_single_unsafe(
-                            violated,
-                            curr_idx,
-                            Some((a_idx, next)),
-                            &states,
-                            &parents,
-                            visited.len(),
-                            transitions_fired,
-                            por_reductions,
-                            t0,
-                            mode_label,
-                            use_symmetry,
-                        );
+                        found_unsafe = Some((violated, a_idx, next));
+                        return false;
                     }
                     let key = if use_symmetry {
                         self.canonicalize_state(&next)
@@ -2779,27 +2924,32 @@ impl<'a> NativeEngine<'a> {
                         if let Some(violated) =
                             self.check_state_invariant(key.as_slice(), &empty_inputs)
                         {
-                            return self.build_single_unsafe(
-                                violated,
-                                curr_idx,
-                                Some((a_idx, key)),
-                                &states,
-                                &parents,
-                                visited.len(),
-                                transitions_fired,
-                                por_reductions,
-                                t0,
-                                mode_label,
-                                use_symmetry,
-                            );
+                            found_unsafe = Some((violated, a_idx, key));
+                            return false;
                         }
                         if visited.len() >= opts.max_states {
                             hit_limit = true;
-                            break;
+                            return false;
                         }
                         states.push(key);
                         parents.push((curr_idx as u32, a_idx as u16));
                     }
+                    true
+                });
+                if let Some((violated, a_idx, bad_st)) = found_unsafe {
+                    return self.build_single_unsafe(
+                        violated,
+                        curr_idx,
+                        Some((a_idx, bad_st)),
+                        &states,
+                        &parents,
+                        visited.len(),
+                        transitions_fired,
+                        por_reductions,
+                        t0,
+                        mode_label,
+                        use_symmetry,
+                    );
                 }
                 if opts.check_deadlock && !had_enabled {
                     return self.build_single_unsafe(
@@ -2998,13 +3148,9 @@ impl<'a> NativeEngine<'a> {
                             }
                             let curr_idx = (start + offset) as u32;
                             let curr_slice = curr.as_slice();
-                            let (cand_a, cand_b) = self.candidate_actions(curr_slice);
                             let mut had_enabled = false;
 
-                            for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                                if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                                    continue;
-                                }
+                            self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                                 had_enabled = true;
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
                                 local_trans += 1;
@@ -3023,7 +3169,7 @@ impl<'a> NativeEngine<'a> {
                                         ));
                                     }
                                     stop_ref.store(true, Ordering::Relaxed);
-                                    break;
+                                    return false;
                                 }
 
                                 let key = if use_symmetry {
@@ -3034,7 +3180,8 @@ impl<'a> NativeEngine<'a> {
                                 let shard_id =
                                     (hash_words(key.as_slice()) as usize) & (NUM_SHARDS - 1);
                                 shard_batches[shard_id].push((key, curr_idx, a_idx as u16));
-                            }
+                                true
+                            });
 
                             if check_deadlock && !had_enabled && !stop_ref.load(Ordering::Relaxed) {
                                 let mut guard = violation_ref.lock().unwrap();
@@ -3326,13 +3473,9 @@ impl<'a> NativeEngine<'a> {
             let mut next_level = Vec::new();
             let mut found_at: Option<(usize, usize)> = None;
 
-            'outer: for (curr_idx, (curr, _, _)) in curr_level.iter().enumerate() {
+            for (curr_idx, (curr, _, _)) in curr_level.iter().enumerate() {
                 let curr_slice = curr.as_slice();
-                let (cand_a, cand_b) = self.candidate_actions(curr_slice);
-                for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                    if !self.is_action_enabled(a_idx, curr_slice, &empty_inputs) {
-                        continue;
-                    }
+                self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                     let raw_next = self.apply_action_into(curr, a_idx, &empty_inputs);
                     let key = if use_symmetry {
                         self.canonicalize_state(&raw_next)
@@ -3342,11 +3485,15 @@ impl<'a> NativeEngine<'a> {
                     if &key == target {
                         next_level.push((key, curr_idx as u32, a_idx as u16));
                         found_at = Some((levels.len(), next_level.len() - 1));
-                        break 'outer;
+                        return false;
                     }
                     if visited.len() < RECOVERY_CAP && visited.insert(key.clone()) {
                         next_level.push((key, curr_idx as u32, a_idx as u16));
                     }
+                    true
+                });
+                if found_at.is_some() {
+                    break;
                 }
             }
 
@@ -3870,16 +4017,16 @@ impl<'a> NativeEngine<'a> {
     fn find_transition_action_name<S: StateWords>(&self, from: &S, to: &S) -> String {
         let empty_inputs: [u64; 0] = [];
         let from_slice = from.as_slice();
-        let (cand_a, cand_b) = self.candidate_actions(from_slice);
-        for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-            if self.is_action_enabled(a_idx, from_slice, &empty_inputs) {
-                let next = self.apply_action_into(from, a_idx, &empty_inputs);
-                if &next == to {
-                    return self.sys.actions[a_idx].name.clone();
-                }
+        let mut found: Option<String> = None;
+        self.for_each_enabled_action(from_slice, &empty_inputs, |a_idx| {
+            let next = self.apply_action_into(from, a_idx, &empty_inputs);
+            if &next == to {
+                found = Some(self.sys.actions[a_idx].name.clone());
+                return false;
             }
-        }
-        "step".to_string()
+            true
+        });
+        found.unwrap_or_else(|| "step".to_string())
     }
 
     fn reconstruct_prefix_with_actions<S: StateWords>(
@@ -4078,25 +4225,78 @@ impl<'a> NativeEngine<'a> {
     }
 }
 
-fn compile_action(act: &FlatAction, code: &mut Vec<Inst>) -> CompiledAction {
+fn compile_action(act: &FlatAction, slots: &[VarSlot], code: &mut Vec<Inst>) -> CompiledAction {
     let mut conjuncts = Vec::new();
     flatten_flat_and(&act.guard, &mut conjuncts);
 
+    let mut always_false = false;
+    let mut w0_guard_mask: u64 = 0;
+    let mut w0_guard_expected: u64 = 0;
+    let mut extra_word_eq: Vec<(u16, u64, u64)> = Vec::new();
     let mut fast_eq = Vec::new();
+    let mut atomic_bit_guards: Vec<(u16, u64, u64)> = Vec::new();
     let mut fast_neq = Vec::new();
     let mut rest = Vec::new();
 
+    let mut add_word_guard = |word_idx: u16, mask: u64, expected: u64| -> bool {
+        if mask == 0 {
+            return expected == 0;
+        }
+        atomic_bit_guards.push((word_idx, mask, expected));
+        if word_idx == 0 {
+            let overlap = w0_guard_mask & mask;
+            if overlap != 0 && ((w0_guard_expected ^ expected) & overlap) != 0 {
+                return false;
+            }
+            w0_guard_mask |= mask;
+            w0_guard_expected |= expected;
+        } else if let Some(entry) = extra_word_eq.iter_mut().find(|e| e.0 == word_idx) {
+            let overlap = entry.1 & mask;
+            if overlap != 0 && ((entry.2 ^ expected) & overlap) != 0 {
+                return false;
+            }
+            entry.1 |= mask;
+            entry.2 |= expected;
+        } else {
+            extra_word_eq.push((word_idx, mask, expected));
+        }
+        true
+    };
+
     for conj in conjuncts {
-        if let Some((var_id, val)) = match_fast_eq(&conj) {
-            fast_eq.push((var_id as u16, val));
+        if let FlatExpr::BoolConst(b) = conj {
+            if !b {
+                always_false = true;
+            }
+        } else if let Some((var_id, val)) = match_fast_eq(&conj) {
+            let slot = slots[var_id];
+            if val > slot.mask
+                || !add_word_guard(slot.word_idx, slot.mask << slot.shift, val << slot.shift)
+            {
+                always_false = true;
+            } else {
+                fast_eq.push((var_id as u16, val));
+            }
+        } else if let Some((var_id, v_mask, v_exp)) = match_fast_bit_guard(&conj) {
+            let slot = slots[var_id];
+            let m_in = v_mask & slot.mask;
+            if (v_exp & !m_in) != 0
+                || !add_word_guard(slot.word_idx, m_in << slot.shift, v_exp << slot.shift)
+            {
+                always_false = true;
+            }
         } else if let Some((var_id, val)) = match_fast_neq(&conj) {
-            fast_neq.push((var_id as u16, val));
+            let slot = slots[var_id];
+            // If forbidden value cannot even fit in this variable's packed mask, neq is trivially true.
+            if val <= slot.mask {
+                fast_neq.push((var_id as u16, val));
+            }
         } else {
             rest.push(conj);
         }
     }
 
-    let guard_prog = if rest.is_empty() {
+    let guard_prog = if rest.is_empty() || always_false {
         ProgSlice { start: 0, len: 0 }
     } else {
         let mut combined = rest[0].clone();
@@ -4111,16 +4311,48 @@ fn compile_action(act: &FlatAction, code: &mut Vec<Inst>) -> CompiledAction {
         compile_expr_to_slice(&combined, code)
     };
 
-    let mut updates = Vec::with_capacity(act.updates.len());
+    let mut w0_clear_mask: u64 = u64::MAX;
+    let mut w0_set_bits: u64 = 0;
+    let mut extra_word_updates: Vec<(u16, u64, u64)> = Vec::new();
+    let mut updates = Vec::new();
+
+    let mut fuse_word_update = |word_idx: u16, clear_mask: u64, set_bits: u64| {
+        if word_idx == 0 {
+            w0_clear_mask &= clear_mask;
+            w0_set_bits = (w0_set_bits & clear_mask) | set_bits;
+        } else if let Some(entry) = extra_word_updates.iter_mut().find(|e| e.0 == word_idx) {
+            entry.1 &= clear_mask;
+            entry.2 = (entry.2 & clear_mask) | set_bits;
+        } else {
+            extra_word_updates.push((word_idx, clear_mask, set_bits));
+        }
+    };
+
     for (&var_id, rhs) in &act.updates {
-        let fast = compile_fast_update(rhs, code);
-        updates.push((var_id as u16, fast));
+        let slot = slots[var_id];
+        if let Some(c) = match_const_expr(rhs) {
+            let set_bits = (c & slot.mask) << slot.shift;
+            fuse_word_update(slot.word_idx, slot.clear_mask, set_bits);
+        } else if let Some((cm, sb)) = match_self_bitset_update(var_id, rhs, slot) {
+            fuse_word_update(slot.word_idx, cm, sb);
+        } else {
+            let fast = compile_fast_update(rhs, code);
+            updates.push((var_id as u16, fast));
+        }
     }
 
     CompiledAction {
+        always_false,
+        w0_guard_mask,
+        w0_guard_expected,
+        extra_word_eq,
         fast_eq,
+        atomic_bit_guards,
         fast_neq,
         guard_prog,
+        w0_clear_mask,
+        w0_set_bits,
+        extra_word_updates,
         updates,
     }
 }
@@ -4559,48 +4791,276 @@ fn pack_var_slots(widths: &[u32]) -> (Vec<VarSlot>, usize, u32) {
     (slots, word_used.len().max(1), total_packed_bits)
 }
 
-fn build_dispatch_table(
-    sys: &FlatSystem,
-    slots: &[VarSlot],
-    actions: &[CompiledAction],
-) -> Option<DispatchTable> {
-    if actions.len() < 16 {
-        return None;
+fn build_action_dispatch(slots: &[VarSlot], actions: &[CompiledAction]) -> ActionDispatch {
+    let live_actions: Vec<usize> = actions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, act)| (!act.always_false).then_some(idx))
+        .collect();
+
+    if live_actions.len() < 8 {
+        return ActionDispatch {
+            bucket_var: None,
+            buckets: Vec::new(),
+            groups: Vec::new(),
+            ungrouped: live_actions,
+        };
     }
+
+    // Step 1: Pick the highest-leverage scalar bucket variable (e.g. `tpos` in EWD840 or
+    // `phase` in protocol specs) whenever it partitions >= 4 actions across >= 3 distinct values
+    // (or covers >= 25% of actions across >= 2 values).
     let mut best_var: Option<(usize, usize)> = None;
     for (v_id, slot) in slots.iter().enumerate() {
         if slot.width > 6 {
             continue;
         }
-        let constrained = actions
-            .iter()
-            .filter(|a| a.fast_eq.iter().any(|&(id, _)| id as usize == v_id))
-            .count();
-        if constrained * 4 >= actions.len() && best_var.is_none_or(|(_, c)| constrained > c) {
-            best_var = Some((v_id, constrained));
-        }
-    }
-    let (var_id, _) = best_var?;
-    let num_buckets = 1usize << slots[var_id].width;
-    let mut buckets = vec![Vec::new(); num_buckets];
-    let mut fallback = Vec::new();
-
-    for (a_idx, act) in actions.iter().enumerate() {
-        if let Some(&(_, val)) = act.fast_eq.iter().find(|&&(id, _)| id as usize == var_id) {
-            if (val as usize) < num_buckets {
-                buckets[val as usize].push(a_idx);
+        let num_buckets = 1usize << slot.width;
+        let mut val_seen = vec![false; num_buckets];
+        let mut constrained = 0usize;
+        for &a_idx in &live_actions {
+            if let Some(&(_, val)) = actions[a_idx]
+                .fast_eq
+                .iter()
+                .find(|&&(id, _)| id as usize == v_id)
+            {
+                if (val as usize) < num_buckets {
+                    constrained += 1;
+                    val_seen[val as usize] = true;
+                }
             }
-        } else {
-            fallback.push(a_idx);
+        }
+        let distinct = val_seen.into_iter().filter(|&b| b).count();
+        let qualifies = (constrained >= 4 && distinct >= 3)
+            || (constrained * 4 >= live_actions.len() && distinct >= 2);
+        if qualifies {
+            // Score by expected skipped actions per state: constrained * (distinct - 1) / distinct
+            let score = constrained * (distinct - 1) * 64 / distinct;
+            if best_var.is_none_or(|(_, s)| score > s) {
+                best_var = Some((v_id, score));
+            }
         }
     }
 
-    let _ = sys;
-    Some(DispatchTable {
-        var_id: var_id as u16,
+    let mut bucket_var: Option<u16> = None;
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    let mut remaining: Vec<usize> = Vec::new();
+
+    if let Some((var_id, _)) = best_var {
+        let num_buckets = 1usize << slots[var_id].width;
+        buckets = vec![Vec::new(); num_buckets];
+        bucket_var = Some(var_id as u16);
+        for &a_idx in &live_actions {
+            if let Some(&(_, val)) = actions[a_idx]
+                .fast_eq
+                .iter()
+                .find(|&&(id, _)| id as usize == var_id)
+            {
+                if (val as usize) < num_buckets {
+                    buckets[val as usize].push(a_idx);
+                    continue;
+                }
+            }
+            remaining.push(a_idx);
+        }
+    } else {
+        remaining = live_actions;
+    }
+
+    // Step 2: Greedily partition remaining actions into shared bitmask GuardGroups (count >= 2).
+    // Actions whose entire guard is just the group predicate go into `always_enabled` so they
+    // execute with zero per-action guard checks once the group predicate passes!
+    let mut groups: Vec<GuardGroup> = Vec::new();
+    loop {
+        let mut counts: HashMap<(u16, u64, u64), usize> = HashMap::new();
+        for &a_idx in &remaining {
+            for &g in &actions[a_idx].atomic_bit_guards {
+                *counts.entry(g).or_insert(0) += 1;
+            }
+        }
+        let best = counts
+            .into_iter()
+            .filter(|&(_, c)| c >= 2)
+            .max_by_key(|&((wi, m, e), c)| (c, std::cmp::Reverse((wi, m, e))));
+        let Some(((word_idx, mask, expected), _)) = best else {
+            break;
+        };
+
+        let mut always_enabled = Vec::new();
+        let mut checked = Vec::new();
+        let mut next_remaining = Vec::with_capacity(remaining.len());
+
+        for a_idx in remaining {
+            let act = &actions[a_idx];
+            let matches_group = act.atomic_bit_guards.contains(&(word_idx, mask, expected));
+            if matches_group {
+                let no_extra = if word_idx == 0 {
+                    act.w0_guard_mask == mask
+                        && act.w0_guard_expected == expected
+                        && act.extra_word_eq.is_empty()
+                } else {
+                    act.w0_guard_mask == 0
+                        && act.extra_word_eq.len() == 1
+                        && act.extra_word_eq[0] == (word_idx, mask, expected)
+                };
+                if no_extra && act.fast_neq.is_empty() && act.guard_prog.is_empty() {
+                    always_enabled.push(a_idx);
+                } else {
+                    checked.push(a_idx);
+                }
+            } else {
+                next_remaining.push(a_idx);
+            }
+        }
+
+        groups.push(GuardGroup {
+            word_idx,
+            mask,
+            expected,
+            always_enabled,
+            checked,
+        });
+        remaining = next_remaining;
+    }
+
+    ActionDispatch {
+        bucket_var,
         buckets,
-        fallback,
-    })
+        groups,
+        ungrouped: remaining,
+    }
+}
+
+fn match_const_expr(expr: &FlatExpr) -> Option<u64> {
+    match expr {
+        FlatExpr::BoolConst(b) => Some(u64::from(*b)),
+        FlatExpr::BitVecConst { value, .. } => Some(*value),
+        _ => None,
+    }
+}
+
+fn match_self_bitset_update(var_id: usize, expr: &FlatExpr, slot: VarSlot) -> Option<(u64, u64)> {
+    match expr {
+        FlatExpr::Binary {
+            op: FlatBinOp::BitOr,
+            lhs,
+            rhs,
+            ..
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (FlatExpr::Var(id), FlatExpr::BitVecConst { value: m, .. })
+            | (FlatExpr::BitVecConst { value: m, .. }, FlatExpr::Var(id))
+                if *id == var_id =>
+            {
+                let sb = (*m & slot.mask) << slot.shift;
+                Some((u64::MAX, sb))
+            }
+            _ => None,
+        },
+        FlatExpr::Binary {
+            op: FlatBinOp::BitAnd,
+            lhs,
+            rhs,
+            ..
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (FlatExpr::Var(id), FlatExpr::BitVecConst { value: m, .. })
+            | (FlatExpr::BitVecConst { value: m, .. }, FlatExpr::Var(id))
+                if *id == var_id =>
+            {
+                let clr = ((!*m) & slot.mask) << slot.shift;
+                Some((!clr, 0))
+            }
+            (FlatExpr::Var(id), FlatExpr::BitNot { expr: inner, .. })
+            | (FlatExpr::BitNot { expr: inner, .. }, FlatExpr::Var(id))
+                if *id == var_id =>
+            {
+                if let FlatExpr::BitVecConst { value: m, .. } = inner.as_ref() {
+                    let clr = (*m & slot.mask) << slot.shift;
+                    Some((!clr, 0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Matches BitSet membership/absence guards like `(Var(id) & bit) != 0` (when `bit` is a single bit)
+/// or `(Var(id) & mask) == exp`, returning `(var_id, var_mask, var_expected)`.
+fn match_fast_bit_guard(expr: &FlatExpr) -> Option<(usize, u64, u64)> {
+    fn extract_var_bitand_const(e: &FlatExpr) -> Option<(usize, u64)> {
+        match e {
+            FlatExpr::Binary {
+                op: FlatBinOp::BitAnd,
+                lhs,
+                rhs,
+                ..
+            } => match (lhs.as_ref(), rhs.as_ref()) {
+                (FlatExpr::Var(id), FlatExpr::BitVecConst { value: m, .. })
+                | (FlatExpr::BitVecConst { value: m, .. }, FlatExpr::Var(id)) => Some((*id, *m)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    match expr {
+        FlatExpr::Binary {
+            op: FlatBinOp::Neq,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (id, bit) = match (lhs.as_ref(), rhs.as_ref()) {
+                (and_e, FlatExpr::BitVecConst { value: 0, .. })
+                | (FlatExpr::BitVecConst { value: 0, .. }, and_e) => {
+                    extract_var_bitand_const(and_e)?
+                }
+                _ => return None,
+            };
+            if bit.is_power_of_two() {
+                Some((id, bit, bit))
+            } else {
+                None
+            }
+        }
+        FlatExpr::Binary {
+            op: FlatBinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (and_e, FlatExpr::BitVecConst { value: exp, .. })
+            | (FlatExpr::BitVecConst { value: exp, .. }, and_e) => {
+                let (id, m) = extract_var_bitand_const(and_e)?;
+                Some((id, m, *exp))
+            }
+            _ => None,
+        },
+        FlatExpr::Not(inner) => {
+            // `~((Var(id) & mask) != 0)` => `(Var(id) & mask) == 0`
+            if let FlatExpr::Binary {
+                op: FlatBinOp::Neq,
+                lhs,
+                rhs,
+                ..
+            } = inner.as_ref()
+            {
+                let (id, m) = match (lhs.as_ref(), rhs.as_ref()) {
+                    (and_e, FlatExpr::BitVecConst { value: 0, .. })
+                    | (FlatExpr::BitVecConst { value: 0, .. }, and_e) => {
+                        extract_var_bitand_const(and_e)?
+                    }
+                    _ => return None,
+                };
+                Some((id, m, 0))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn match_fast_eq(expr: &FlatExpr) -> Option<(usize, u64)> {

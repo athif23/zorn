@@ -2204,3 +2204,85 @@ PROPERTY AlwaysReset
         }
     }
 }
+
+#[test]
+fn test_word_fused_bitset_ops_and_grouped_guard_dispatch() {
+    // Exercises fused BitSet membership (`x \in S`), absence (`x \notin S`),
+    // union (`S \cup {x}`), difference (`S \ {x}`), shared GuardGroups, and conflicting guards.
+    let tla = r#"
+---- MODULE FusedBitSet ----
+CONSTANTS Items
+VARIABLES ready, done
+Init == ready = {} /\ done = {}
+Add(i) ==
+    /\ i \notin ready
+    /\ i \notin done
+    /\ ready' = ready \cup {i}
+    /\ UNCHANGED done
+Complete(i) ==
+    /\ i \in ready
+    /\ i \notin done
+    /\ ready' = ready \ {i}
+    /\ done' = done \cup {i}
+Impossible(i) ==
+    /\ i \in ready
+    /\ i \notin ready
+    /\ ready' = Items
+    /\ done' = Items
+Next == \E i \in Items : Add(i) \/ Complete(i) \/ Impossible(i)
+Disjoint == ready \cap done = {}
+NotAllDone == done # Items
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS Items = {a, b, c, d}
+INIT Init
+NEXT Next
+INVARIANT Disjoint
+CHECK_DEADLOCK FALSE
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    let eng_s = NativeEngine::new(&flat_s);
+    assert_eq!(eng_s.num_words(), 1);
+    // Each of the 4 items is independently in {unseen, ready, done} => 3^4 = 81 states!
+    for workers in [1, 4] {
+        match eng_s.check(&NativeOptions {
+            workers,
+            check_deadlock: false,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 81),
+            other => panic!(
+                "Expected FusedBitSet ExhaustiveSafe(81) with workers={}, got {:?}",
+                workers, other
+            ),
+        }
+    }
+
+    // Negative: NotAllDone is violated after 8 steps (4 Adds + 4 Completes)
+    let cfg_bug = "\
+CONSTANTS Items = {a, b, c, d}
+INIT Init
+NEXT Next
+INVARIANT Disjoint
+INVARIANT NotAllDone
+CHECK_DEADLOCK FALSE
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    let eng_b = NativeEngine::new(&flat_b);
+    match eng_b.check(&NativeOptions {
+        workers: 4,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 9); // Init + 8 steps
+        }
+        other => panic!("Expected NotAllDone violation at depth 8, got {:?}", other),
+    }
+}

@@ -447,39 +447,37 @@ impl<'a> NativeEngine<'a> {
                     }
                     let idx = buf.cursor;
                     let curr_word = curr_level[idx].0;
-                    let curr_arr = [curr_word];
-                    let (cand_a, cand_b) = self.candidate_actions(&curr_arr);
                     let mut had_enabled = false;
                     let mut hit_overflow = false;
 
-                    for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                        if !self.is_action_enabled(a_idx, &curr_arr, &empty_inputs) {
-                            continue;
-                        }
+                    self.for_each_enabled_u64(curr_word, |a_idx, next_word| {
                         had_enabled = true;
-                        let next_arr = self.apply_action_into(&curr_arr, a_idx, &empty_inputs);
                         local_trans += 1;
 
-                        if let Some(violated) =
-                            self.check_action_properties(&curr_arr, &next_arr, &empty_inputs)
-                        {
-                            let mut guard = violation.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some((violated, idx, Some((a_idx, next_arr[0]))));
+                        if !self.action_prop_progs.is_empty() && curr_word != next_word {
+                            if let Some(violated) = self.check_action_properties(
+                                &[curr_word],
+                                &[next_word],
+                                &empty_inputs,
+                            ) {
+                                let mut guard = violation.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some((violated, idx, Some((a_idx, next_word))));
+                                }
+                                stop_flag.store(true, Ordering::Relaxed);
+                                return false;
                             }
-                            stop_flag.store(true, Ordering::Relaxed);
-                            break;
                         }
 
                         let key_word = if use_symmetry {
-                            self.canonicalize_state(&next_arr)[0]
+                            self.canonicalize_state(&[next_word])[0]
                         } else {
-                            next_arr[0]
+                            next_word
                         };
 
                         if hit_overflow {
                             buf.overflow.push((key_word, idx as u32, a_idx as u16));
-                            continue;
+                            return true;
                         }
 
                         match tbl.try_insert(key_word) {
@@ -493,7 +491,7 @@ impl<'a> NativeEngine<'a> {
                                         *guard = Some((violated, idx, Some((a_idx, key_word))));
                                     }
                                     stop_flag.store(true, Ordering::Relaxed);
-                                    break;
+                                    return false;
                                 }
                                 buf.next.push((key_word, idx as u32, a_idx as u16));
                                 pending_added += 1;
@@ -513,7 +511,8 @@ impl<'a> NativeEngine<'a> {
                                 buf.overflow.push((key_word, idx as u32, a_idx as u16));
                             }
                         }
-                    }
+                        true
+                    });
 
                     if check_deadlock && !had_enabled && !stop_flag.load(Ordering::Relaxed) {
                         let mut guard = violation.lock().unwrap();
@@ -818,39 +817,37 @@ impl<'a> NativeEngine<'a> {
                     }
                     let idx = buf.cursor;
                     let curr_word = curr_guard[idx];
-                    let curr_arr = [curr_word];
-                    let (cand_a, cand_b) = self.candidate_actions(&curr_arr);
                     let mut had_enabled = false;
                     let mut hit_overflow = false;
 
-                    for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                        if !self.is_action_enabled(a_idx, &curr_arr, &empty_inputs) {
-                            continue;
-                        }
+                    self.for_each_enabled_u64(curr_word, |a_idx, next_word| {
                         had_enabled = true;
-                        let next_arr = self.apply_action_into(&curr_arr, a_idx, &empty_inputs);
                         local_trans += 1;
 
-                        if let Some(violated) =
-                            self.check_action_properties(&curr_arr, &next_arr, &empty_inputs)
-                        {
-                            let mut guard = violation.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some((violated, curr_word, Some((a_idx, next_arr[0]))));
+                        if !self.action_prop_progs.is_empty() && curr_word != next_word {
+                            if let Some(violated) = self.check_action_properties(
+                                &[curr_word],
+                                &[next_word],
+                                &empty_inputs,
+                            ) {
+                                let mut guard = violation.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some((violated, curr_word, Some((a_idx, next_word))));
+                                }
+                                stop_flag.store(true, Ordering::Relaxed);
+                                return false;
                             }
-                            stop_flag.store(true, Ordering::Relaxed);
-                            break;
                         }
 
                         let key_word = if use_symmetry {
-                            self.canonicalize_state(&next_arr)[0]
+                            self.canonicalize_state(&[next_word])[0]
                         } else {
-                            next_arr[0]
+                            next_word
                         };
 
                         if hit_overflow {
                             buf.overflow.push((key_word, idx as u32, a_idx as u16));
-                            continue;
+                            return true;
                         }
 
                         match tbl.try_insert(key_word) {
@@ -865,7 +862,7 @@ impl<'a> NativeEngine<'a> {
                                             Some((violated, curr_word, Some((a_idx, key_word))));
                                     }
                                     stop_flag.store(true, Ordering::Relaxed);
-                                    break;
+                                    return false;
                                 }
                                 buf.next.push(key_word);
                                 pending_added += 1;
@@ -885,7 +882,8 @@ impl<'a> NativeEngine<'a> {
                                 buf.overflow.push((key_word, idx as u32, a_idx as u16));
                             }
                         }
-                    }
+                        true
+                    });
 
                     if check_deadlock && !had_enabled && !stop_flag.load(Ordering::Relaxed) {
                         let mut guard = violation.lock().unwrap();
@@ -1158,35 +1156,33 @@ impl<'a> NativeEngine<'a> {
                         break;
                     }
                     let u_id = buf.cursor as u32;
-                    let curr_arr = states_guard[buf.cursor];
-                    let (cand_a, cand_b) = self.candidate_actions(&curr_arr);
+                    let curr_word = states_guard[buf.cursor][0];
                     let start_edges = buf.edge_targets.len();
                     let mut hit_overflow = false;
 
-                    for &a_idx in cand_a.iter().chain(cand_b.iter()) {
-                        if !self.is_action_enabled(a_idx, &curr_arr, &empty_inputs) {
-                            continue;
-                        }
-                        let next_arr = self.apply_action_into(&curr_arr, a_idx, &empty_inputs);
+                    self.for_each_enabled_u64(curr_word, |a_idx, next_word| {
                         local_trans += 1;
 
-                        if let Some(violated) =
-                            self.check_action_properties(&curr_arr, &next_arr, &empty_inputs)
-                        {
-                            let mut guard = violation.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some((violated, u_id, Some((a_idx, next_arr))));
+                        if !self.action_prop_progs.is_empty() && curr_word != next_word {
+                            if let Some(violated) = self.check_action_properties(
+                                &[curr_word],
+                                &[next_word],
+                                &empty_inputs,
+                            ) {
+                                let mut guard = violation.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some((violated, u_id, Some((a_idx, [next_word]))));
+                                }
+                                stop_flag.store(true, Ordering::Relaxed);
+                                return false;
                             }
-                            stop_flag.store(true, Ordering::Relaxed);
-                            break;
                         }
 
-                        let next_word = next_arr[0];
                         if hit_overflow {
                             let edge_pos = buf.edge_targets.len();
                             buf.edge_targets.push(0);
                             buf.overflow.push((edge_pos, next_word, u_id, a_idx as u16));
-                            continue;
+                            return true;
                         }
 
                         match tbl.try_get_or_insert(next_word, &next_id, max_states) {
@@ -1195,14 +1191,14 @@ impl<'a> NativeEngine<'a> {
                             }
                             IdInsertResult::Inserted(new_id) => {
                                 if let Some(violated) =
-                                    self.check_state_invariant(&next_arr, &empty_inputs)
+                                    self.check_state_invariant(&[next_word], &empty_inputs)
                                 {
                                     let mut guard = violation.lock().unwrap();
                                     if guard.is_none() {
-                                        *guard = Some((violated, u_id, Some((a_idx, next_arr))));
+                                        *guard = Some((violated, u_id, Some((a_idx, [next_word]))));
                                     }
                                     stop_flag.store(true, Ordering::Relaxed);
-                                    break;
+                                    return false;
                                 }
                                 buf.edge_targets.push(new_id);
                                 buf.new_states.push((new_id, next_word, u_id, a_idx as u16));
@@ -1213,7 +1209,7 @@ impl<'a> NativeEngine<'a> {
                             IdInsertResult::HitMaxStates => {
                                 hit_limit.store(true, Ordering::Relaxed);
                                 stop_flag.store(true, Ordering::Relaxed);
-                                break;
+                                return false;
                             }
                             IdInsertResult::NeedResize => {
                                 hit_overflow = true;
@@ -1223,7 +1219,8 @@ impl<'a> NativeEngine<'a> {
                                 buf.overflow.push((edge_pos, next_word, u_id, a_idx as u16));
                             }
                         }
-                    }
+                        true
+                    });
 
                     let edge_count = (buf.edge_targets.len() - start_edges) as u32;
                     if check_deadlock && edge_count == 0 && !stop_flag.load(Ordering::Relaxed) {

@@ -2,10 +2,6 @@
 
 This directory contains unmodified specifications from the official MIT-licensed [`tlaplus/Examples`](https://github.com/tlaplus/Examples) repository alongside scaled `.cfg` configurations and reproduction scripts so anyone can verify Zorn's state parity, speed, and memory usage locally.
 
-![Zorn 0.3 Speed Benchmark](../docs/images/zorn-speed.png)
-
-![Zorn 0.3 Bit-Packing and RAM](../docs/images/zorn-packing.png)
-
 ## Methodology & Test Environment
 
 - **Hardware:** Windows 11 (x64), AMD Ryzen 5 6000 series, 16 GB RAM

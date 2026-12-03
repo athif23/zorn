@@ -4,5 +4,7 @@
 *.profraw
 HANDOFF.md
 RESEARCH.md
+CLAUDE.local.md
+.agents/rules/local.md
 .DS_Store
 Thumbs.db

@@ -197,6 +197,10 @@ pub struct FlatSystem {
     pub init_properties: Vec<(String, FlatExpr)>,
     /// Two-state safety properties `[][P(s, s')]_vars` (including refinement `[][M!Next]_M!vars`).
     pub action_properties: Vec<(String, FlatExpr)>,
+    /// Optional state-space filter predicate from `.cfg` `CONSTRAINT` / `CONSTRAINTS`.
+    pub state_constraint: Option<FlatExpr>,
+    /// Optional transition filter predicate from `.cfg` `ACTION_CONSTRAINT` / `ACTION_CONSTRAINTS`.
+    pub action_constraint: Option<FlatExpr>,
     /// Weak fairness constraints `WF_vars(A)` extracted from `Spec`.
     pub weak_fairness: Vec<FairnessGroup>,
     /// Strong fairness constraints `SF_vars(A)` extracted from `Spec`.

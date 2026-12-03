@@ -654,6 +654,8 @@ pub struct NativeEngine<'a> {
     inv_prog: ProgSlice,
     init_prop_progs: Vec<(String, ProgSlice)>,
     action_prop_progs: Vec<(String, ProgSlice)>,
+    constraint_prog: ProgSlice,
+    action_constraint_prog: ProgSlice,
     wf_groups: Vec<Vec<CompiledAction>>,
     sf_groups: Vec<Vec<CompiledAction>>,
     liveness: Vec<CompiledLiveness>,
@@ -683,6 +685,14 @@ impl<'a> NativeEngine<'a> {
             let prog = compile_expr_to_slice(prop, &mut code);
             action_prop_progs.push((name.clone(), prog));
         }
+        let constraint_prog = match &sys.state_constraint {
+            Some(c) => compile_expr_to_slice(c, &mut code),
+            None => ProgSlice { start: 0, len: 0 },
+        };
+        let action_constraint_prog = match &sys.action_constraint {
+            Some(ac) => compile_expr_to_slice(ac, &mut code),
+            None => ProgSlice { start: 0, len: 0 },
+        };
 
         let compiled_actions: Vec<CompiledAction> = sys
             .actions
@@ -830,6 +840,8 @@ impl<'a> NativeEngine<'a> {
             inv_prog,
             init_prop_progs,
             action_prop_progs,
+            constraint_prog,
+            action_constraint_prog,
             wf_groups,
             sf_groups,
             liveness,
@@ -1631,6 +1643,21 @@ impl<'a> NativeEngine<'a> {
         None
     }
 
+    #[inline(always)]
+    fn transition_satisfies_constraints(&self, curr: &[u64], next: &[u64], inputs: &[u64]) -> bool {
+        if !self.constraint_prog.is_empty()
+            && self.eval_prog(self.constraint_prog, next, None, inputs) == 0
+        {
+            return false;
+        }
+        if !self.action_constraint_prog.is_empty()
+            && self.eval_prog(self.action_constraint_prog, curr, Some(next), inputs) == 0
+        {
+            return false;
+        }
+        true
+    }
+
     #[inline]
     fn check_state_invariant(&self, state: &[u64], inputs: &[u64]) -> Option<String> {
         if self.eval_prog(self.inv_prog, state, None, inputs) == 0 {
@@ -1708,6 +1735,11 @@ impl<'a> NativeEngine<'a> {
                 }
                 states = expanded;
             }
+        }
+        if !self.constraint_prog.is_empty() {
+            states.retain(|s| {
+                self.eval_prog(self.constraint_prog, s.as_slice(), None, &empty_inputs) != 0
+            });
         }
         states
     }
@@ -1876,7 +1908,13 @@ impl<'a> NativeEngine<'a> {
         want_liveness: bool,
         use_symmetry: bool,
     ) -> bool {
-        if !opts.enable_por || want_liveness || opts.low_mem || use_symmetry {
+        if !opts.enable_por
+            || want_liveness
+            || opts.low_mem
+            || use_symmetry
+            || !self.constraint_prog.is_empty()
+            || !self.action_constraint_prog.is_empty()
+        {
             return false;
         }
         if opts.force_por {
@@ -2042,6 +2080,13 @@ impl<'a> NativeEngine<'a> {
                             self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                                 had_enabled = true;
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
+                                if !self.transition_satisfies_constraints(
+                                    curr_slice,
+                                    next.as_slice(),
+                                    &empty_inputs,
+                                ) {
+                                    return true;
+                                }
                                 local_trans += 1;
 
                                 if let Some(violated) = self.check_action_properties(
@@ -2299,6 +2344,13 @@ impl<'a> NativeEngine<'a> {
 
                                 self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                                     let next = self.apply_action_into(curr, a_idx, &empty_inputs);
+                                    if !self.transition_satisfies_constraints(
+                                        curr_slice,
+                                        next.as_slice(),
+                                        &empty_inputs,
+                                    ) {
+                                        return true;
+                                    }
                                     if let Some(violated) = self.check_action_properties(
                                         curr_slice,
                                         next.as_slice(),
@@ -2908,6 +2960,13 @@ impl<'a> NativeEngine<'a> {
                 self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                     had_enabled = true;
                     let next = self.apply_action_into(&curr, a_idx, &empty_inputs);
+                    if !self.transition_satisfies_constraints(
+                        curr_slice,
+                        next.as_slice(),
+                        &empty_inputs,
+                    ) {
+                        return true;
+                    }
                     transitions_fired += 1;
                     if let Some(violated) =
                         self.check_action_properties(curr_slice, next.as_slice(), &empty_inputs)
@@ -3153,6 +3212,13 @@ impl<'a> NativeEngine<'a> {
                             self.for_each_enabled_action(curr_slice, &empty_inputs, |a_idx| {
                                 had_enabled = true;
                                 let next = self.apply_action_into(curr, a_idx, &empty_inputs);
+                                if !self.transition_satisfies_constraints(
+                                    curr_slice,
+                                    next.as_slice(),
+                                    &empty_inputs,
+                                ) {
+                                    return true;
+                                }
                                 local_trans += 1;
 
                                 if let Some(violated) = self.check_action_properties(

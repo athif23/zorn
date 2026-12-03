@@ -177,8 +177,10 @@ pub enum Expr {
 pub enum ConstValue {
     Bool(bool),
     Int(u64),
+    SignedInt(i64),
     ModelValue(String),
     ModelSet(Vec<String>),
+    SetOfSets(Vec<Vec<String>>),
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +190,10 @@ pub struct ConfigAst {
     pub next: String,
     pub invariants: Vec<String>,
     pub properties: Vec<String>,
+    pub constraints: Vec<String>,
+    pub action_constraints: Vec<String>,
     pub constants: BTreeMap<String, ConstValue>,
+    pub op_overrides: BTreeMap<String, String>,
     pub check_deadlock: Option<bool>,
     pub symmetry: Option<String>,
 }

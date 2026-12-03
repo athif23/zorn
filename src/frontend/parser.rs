@@ -1216,13 +1216,118 @@ impl Parser {
         }
     }
 
+    fn is_cfg_section_kw(s: &str) -> bool {
+        matches!(
+            s,
+            "INIT"
+                | "NEXT"
+                | "INVARIANT"
+                | "INVARIANTS"
+                | "PROPERTY"
+                | "PROPERTIES"
+                | "SPECIFICATION"
+                | "CHECK_DEADLOCK"
+                | "SYMMETRY"
+                | "CONSTRAINT"
+                | "CONSTRAINTS"
+                | "ACTION_CONSTRAINT"
+                | "ACTION_CONSTRAINTS"
+                | "VIEW"
+                | "ALIAS"
+                | "POSTCONDITION"
+        )
+    }
+
+    fn parse_cfg_atom(&mut self) -> Result<String, String> {
+        match self.peek_kind().clone() {
+            TokenKind::Ident(s) | TokenKind::Str(s) => {
+                self.bump();
+                Ok(s)
+            }
+            TokenKind::Int(v) => {
+                self.bump();
+                Ok(v.to_string())
+            }
+            TokenKind::Minus => {
+                self.bump();
+                match self.peek_kind().clone() {
+                    TokenKind::Int(v) => {
+                        self.bump();
+                        Ok(format!("-{}", v))
+                    }
+                    other => Err(format!(
+                        "Expected integer after '-' in .cfg, found {:?} at {}:{}",
+                        other,
+                        self.peek().line,
+                        self.peek().col
+                    )),
+                }
+            }
+            TokenKind::True => {
+                self.bump();
+                Ok("TRUE".to_string())
+            }
+            TokenKind::False => {
+                self.bump();
+                Ok("FALSE".to_string())
+            }
+            other => Err(format!(
+                "Expected constant element in .cfg, found {:?} at {}:{}",
+                other,
+                self.peek().line,
+                self.peek().col
+            )),
+        }
+    }
+
+    fn parse_cfg_set_literal(&mut self) -> Result<ConstValue, String> {
+        self.expect(TokenKind::LBrace)?;
+        if *self.peek_kind() == TokenKind::RBrace {
+            self.bump();
+            return Ok(ConstValue::ModelSet(Vec::new()));
+        }
+        if *self.peek_kind() == TokenKind::LBrace {
+            let mut subsets = Vec::new();
+            loop {
+                self.expect(TokenKind::LBrace)?;
+                let mut sub = Vec::new();
+                if *self.peek_kind() != TokenKind::RBrace {
+                    sub.push(self.parse_cfg_atom()?);
+                    while *self.peek_kind() == TokenKind::Comma {
+                        self.bump();
+                        sub.push(self.parse_cfg_atom()?);
+                    }
+                }
+                self.expect(TokenKind::RBrace)?;
+                subsets.push(sub);
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace)?;
+            return Ok(ConstValue::SetOfSets(subsets));
+        }
+        let mut elems = vec![self.parse_cfg_atom()?];
+        while *self.peek_kind() == TokenKind::Comma {
+            self.bump();
+            elems.push(self.parse_cfg_atom()?);
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(ConstValue::ModelSet(elems))
+    }
+
     fn parse_config(&mut self) -> Result<ConfigAst, String> {
         let mut specification: Option<String> = None;
         let mut init = String::new();
         let mut next = String::new();
         let mut invariants = Vec::new();
         let mut properties = Vec::new();
+        let mut constraints = Vec::new();
+        let mut action_constraints = Vec::new();
         let mut constants = BTreeMap::new();
+        let mut op_overrides = BTreeMap::new();
         let mut check_deadlock: Option<bool> = None;
         let mut symmetry: Option<String> = None;
 
@@ -1232,48 +1337,117 @@ impl Parser {
                 TokenKind::Constants => {
                     self.bump();
                     while let TokenKind::Ident(_) = self.peek_kind() {
-                        if *self.peek_at(1) != TokenKind::Eq {
+                        let is_eq = *self.peek_at(1) == TokenKind::Eq;
+                        let is_override = *self.peek_at(1) == TokenKind::LArrow;
+                        if !is_eq && !is_override {
                             break;
                         }
                         let cname = self.expect_ident()?;
-                        self.expect(TokenKind::Eq)?;
-                        match self.peek_kind().clone() {
-                            TokenKind::LBrace => {
+                        self.bump(); // '=' or '<-'
+                        if is_override {
+                            // Optional module qualifier: `X <- [Mod] Op`
+                            if *self.peek_kind() == TokenKind::LBracket {
                                 self.bump();
-                                let elems = self.parse_ident_list()?;
-                                self.expect(TokenKind::RBrace)?;
-                                constants.insert(cname, ConstValue::ModelSet(elems));
+                                let _ = self.expect_ident()?;
+                                self.expect(TokenKind::RBracket)?;
                             }
-                            TokenKind::Int(v) => {
-                                self.bump();
-                                constants.insert(cname, ConstValue::Int(v));
+                            match self.peek_kind().clone() {
+                                TokenKind::LBrace => {
+                                    let val = self.parse_cfg_set_literal()?;
+                                    constants.insert(cname, val);
+                                }
+                                TokenKind::Int(v) => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::Int(v));
+                                }
+                                TokenKind::Minus => {
+                                    self.bump();
+                                    if let TokenKind::Int(v) = self.peek_kind().clone() {
+                                        self.bump();
+                                        constants.insert(cname, ConstValue::SignedInt(-(v as i64)));
+                                    } else {
+                                        return Err(format!(
+                                            "Expected integer after '-' in .cfg at {}:{}",
+                                            self.peek().line,
+                                            self.peek().col
+                                        ));
+                                    }
+                                }
+                                TokenKind::True => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::Bool(true));
+                                }
+                                TokenKind::False => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::Bool(false));
+                                }
+                                TokenKind::Str(s) => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::ModelValue(s));
+                                }
+                                TokenKind::Ident(_) => {
+                                    let target = self.expect_cfg_ident()?;
+                                    op_overrides.insert(cname, target);
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "Unsupported CONSTANT override {:?} in .cfg at {}:{}",
+                                        other,
+                                        self.peek().line,
+                                        self.peek().col
+                                    ));
+                                }
                             }
-                            TokenKind::True => {
-                                self.bump();
-                                constants.insert(cname, ConstValue::Bool(true));
-                            }
-                            TokenKind::False => {
-                                self.bump();
-                                constants.insert(cname, ConstValue::Bool(false));
-                            }
-                            TokenKind::Ident(s) | TokenKind::Str(s) => {
-                                self.bump();
-                                constants.insert(cname, ConstValue::ModelValue(s));
-                            }
-                            other => {
-                                return Err(format!(
-                                    "Unsupported CONSTANT value {:?} in .cfg at {}:{}",
-                                    other,
-                                    self.peek().line,
-                                    self.peek().col
-                                ));
+                        } else {
+                            match self.peek_kind().clone() {
+                                TokenKind::LBrace => {
+                                    let val = self.parse_cfg_set_literal()?;
+                                    constants.insert(cname, val);
+                                }
+                                TokenKind::Int(v) => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::Int(v));
+                                }
+                                TokenKind::Minus => {
+                                    self.bump();
+                                    if let TokenKind::Int(v) = self.peek_kind().clone() {
+                                        self.bump();
+                                        constants.insert(cname, ConstValue::SignedInt(-(v as i64)));
+                                    } else {
+                                        return Err(format!(
+                                            "Expected integer after '-' in .cfg at {}:{}",
+                                            self.peek().line,
+                                            self.peek().col
+                                        ));
+                                    }
+                                }
+                                TokenKind::True => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::Bool(true));
+                                }
+                                TokenKind::False => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::Bool(false));
+                                }
+                                TokenKind::Ident(s) | TokenKind::Str(s) => {
+                                    self.bump();
+                                    constants.insert(cname, ConstValue::ModelValue(s));
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "Unsupported CONSTANT value {:?} in .cfg at {}:{}",
+                                        other,
+                                        self.peek().line,
+                                        self.peek().col
+                                    ));
+                                }
                             }
                         }
                     }
                 }
                 TokenKind::Ident(ref kw) if kw == "SPECIFICATION" => {
                     self.bump();
-                    specification = Some(self.expect_ident()?);
+                    specification = Some(self.expect_cfg_ident()?);
                 }
                 TokenKind::Ident(ref kw) if kw == "CHECK_DEADLOCK" => {
                     self.bump();
@@ -1298,31 +1472,20 @@ impl Parser {
                 }
                 TokenKind::Ident(ref kw) if kw == "SYMMETRY" => {
                     self.bump();
-                    symmetry = Some(self.expect_ident()?);
+                    symmetry = Some(self.expect_cfg_ident()?);
                 }
                 TokenKind::Ident(ref kw) if kw == "INIT" => {
                     self.bump();
-                    init = self.expect_ident()?;
+                    init = self.expect_cfg_ident()?;
                 }
                 TokenKind::Ident(ref kw) if kw == "NEXT" => {
                     self.bump();
-                    next = self.expect_ident()?;
+                    next = self.expect_cfg_ident()?;
                 }
                 TokenKind::Ident(ref kw) if kw == "INVARIANT" || kw == "INVARIANTS" => {
                     self.bump();
                     while let TokenKind::Ident(ref s) = self.peek_kind() {
-                        if matches!(
-                            s.as_str(),
-                            "INIT"
-                                | "NEXT"
-                                | "INVARIANT"
-                                | "INVARIANTS"
-                                | "PROPERTY"
-                                | "PROPERTIES"
-                                | "SPECIFICATION"
-                                | "CHECK_DEADLOCK"
-                                | "SYMMETRY"
-                        ) {
+                        if Self::is_cfg_section_kw(s) {
                             break;
                         }
                         invariants.push(self.expect_cfg_ident()?);
@@ -1331,21 +1494,39 @@ impl Parser {
                 TokenKind::Ident(ref kw) if kw == "PROPERTY" || kw == "PROPERTIES" => {
                     self.bump();
                     while let TokenKind::Ident(ref s) = self.peek_kind() {
-                        if matches!(
-                            s.as_str(),
-                            "INIT"
-                                | "NEXT"
-                                | "INVARIANT"
-                                | "INVARIANTS"
-                                | "PROPERTY"
-                                | "PROPERTIES"
-                                | "SPECIFICATION"
-                                | "CHECK_DEADLOCK"
-                                | "SYMMETRY"
-                        ) {
+                        if Self::is_cfg_section_kw(s) {
                             break;
                         }
                         properties.push(self.expect_cfg_ident()?);
+                    }
+                }
+                TokenKind::Ident(ref kw) if kw == "CONSTRAINT" || kw == "CONSTRAINTS" => {
+                    self.bump();
+                    while let TokenKind::Ident(ref s) = self.peek_kind() {
+                        if Self::is_cfg_section_kw(s) {
+                            break;
+                        }
+                        constraints.push(self.expect_cfg_ident()?);
+                    }
+                }
+                TokenKind::Ident(ref kw)
+                    if kw == "ACTION_CONSTRAINT" || kw == "ACTION_CONSTRAINTS" =>
+                {
+                    self.bump();
+                    while let TokenKind::Ident(ref s) = self.peek_kind() {
+                        if Self::is_cfg_section_kw(s) {
+                            break;
+                        }
+                        action_constraints.push(self.expect_cfg_ident()?);
+                    }
+                }
+                TokenKind::Ident(ref kw) if kw == "ALIAS" || kw == "POSTCONDITION" => {
+                    self.bump();
+                    while let TokenKind::Ident(ref s) = self.peek_kind() {
+                        if Self::is_cfg_section_kw(s) {
+                            break;
+                        }
+                        let _ = self.expect_cfg_ident()?;
                     }
                 }
                 other => {
@@ -1367,7 +1548,10 @@ impl Parser {
             next,
             invariants,
             properties,
+            constraints,
+            action_constraints,
             constants,
+            op_overrides,
             check_deadlock,
             symmetry,
         })

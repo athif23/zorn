@@ -223,6 +223,7 @@ struct PartialAction {
 struct Lowerer<'a> {
     module: &'a ModuleAst,
     config: &'a ConfigAst,
+    constants: BTreeMap<String, ConstValue>,
     opts: LowerOptions,
     defs: BTreeMap<String, &'a OpDef>,
     vars: Vec<FlatVar>,
@@ -237,11 +238,12 @@ struct Lowerer<'a> {
 
 impl<'a> Lowerer<'a> {
     fn new(module: &'a ModuleAst, config: &'a ConfigAst, opts: LowerOptions) -> Self {
+        let mut constants = config.constants.clone();
         let mut defs = BTreeMap::new();
         let mut finite_sets = BTreeMap::new();
         let mut default_universe = Vec::new();
 
-        for (k, v) in &config.constants {
+        for (k, v) in &constants {
             if let ConstValue::ModelSet(elems) = v {
                 if default_universe.is_empty() {
                     default_universe = elems.clone();
@@ -251,9 +253,21 @@ impl<'a> Lowerer<'a> {
         }
 
         let mut all_strings = BTreeSet::new();
-        for v in config.constants.values() {
-            if let ConstValue::ModelValue(s) = v {
-                all_strings.insert(s.clone());
+        for v in constants.values() {
+            match v {
+                ConstValue::ModelValue(s) => {
+                    all_strings.insert(s.clone());
+                }
+                ConstValue::SetOfSets(sets) => {
+                    for sub in sets {
+                        for e in sub {
+                            if e.parse::<i64>().is_err() && e != "TRUE" && e != "FALSE" {
+                                all_strings.insert(e.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         for d in &module.defs {
@@ -284,8 +298,8 @@ impl<'a> Lowerer<'a> {
                     }
                     Expr::Range { lo, hi } => {
                         if let (Some(l), Some(h)) = (
-                            eval_const_u64(lo, &config.constants),
-                            eval_const_u64(hi, &config.constants),
+                            eval_const_u64(lo, &constants),
+                            eval_const_u64(hi, &constants),
                         ) {
                             if h >= l && (h - l) <= 32 {
                                 let names: Vec<String> = (l..=h).map(|x| x.to_string()).collect();
@@ -301,6 +315,54 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        // Apply .cfg operator overrides (CONSTANT X <- Op) and constant shadowing.
+        for (target, repl) in &config.op_overrides {
+            if repl != target {
+                if let Some(&op_def) = defs.get(repl) {
+                    defs.insert(target.clone(), op_def);
+                } else {
+                    defs.remove(target);
+                    constants.insert(target.clone(), ConstValue::ModelValue(repl.clone()));
+                    all_strings.insert(repl.clone());
+                }
+                if let Some(elems) = finite_sets.get(repl).cloned() {
+                    finite_sets.insert(target.clone(), elems);
+                }
+            } else {
+                defs.remove(target);
+                constants.insert(target.clone(), ConstValue::ModelValue(target.clone()));
+                all_strings.insert(target.clone());
+            }
+        }
+        // Any explicit .cfg constant assignment overrides module-level CHOOSE definitions of the same name.
+        for k in constants.keys() {
+            if let Some(def) = defs.get(k) {
+                if def.params.is_empty() && matches!(def.body, Expr::Choose { .. }) {
+                    defs.remove(k);
+                }
+            }
+        }
+
+        // Propagate finite_sets through zero-arg alias definitions (e.g. Ballot == Nat after Nat <- NatOverride).
+        for _ in 0..4 {
+            let mut added = Vec::new();
+            for d in &module.defs {
+                if d.params.is_empty() && !finite_sets.contains_key(&d.name) {
+                    if let Expr::Ident(target) = &d.body {
+                        if let Some(elems) = finite_sets.get(target) {
+                            added.push((d.name.clone(), elems.clone()));
+                        }
+                    }
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            for (k, v) in added {
+                finite_sets.insert(k, v);
+            }
+        }
+
         collect_value_used_model_sets(module, &finite_sets, &mut all_strings);
         let enum_ty = ScalarType::Enum(all_strings.into_iter().collect());
         let inferred_set_types = infer_empty_set_types(module, &finite_sets, &default_universe);
@@ -308,6 +370,7 @@ impl<'a> Lowerer<'a> {
         Self {
             module,
             config,
+            constants,
             opts,
             defs,
             vars: Vec::new(),
@@ -525,6 +588,32 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        let mut state_constraint: Option<FlatExpr> = None;
+        for cname in &self.config.constraints {
+            let cdef = self
+                .defs
+                .get(cname)
+                .ok_or_else(|| format!("CONSTRAINT operator '{}' not found", cname))?;
+            let cexpr = self.lower_value_expr(&cdef.body, &BTreeMap::new(), None, false)?;
+            state_constraint = Some(match state_constraint {
+                None => cexpr,
+                Some(prev) => and_expr(prev, cexpr),
+            });
+        }
+
+        let mut action_constraint: Option<FlatExpr> = None;
+        for acname in &self.config.action_constraints {
+            let acdef = self
+                .defs
+                .get(acname)
+                .ok_or_else(|| format!("ACTION_CONSTRAINT operator '{}' not found", acname))?;
+            let acexpr = self.lower_value_expr(&acdef.body, &BTreeMap::new(), None, true)?;
+            action_constraint = Some(match action_constraint {
+                None => acexpr,
+                Some(prev) => and_expr(prev, acexpr),
+            });
+        }
+
         let symmetry = self.build_symmetry_spec(&init_name, &next_name)?;
 
         Ok(FlatSystem {
@@ -535,6 +624,8 @@ impl<'a> Lowerer<'a> {
             invariant: inv_expr,
             init_properties,
             action_properties,
+            state_constraint,
+            action_constraint,
             weak_fairness,
             strong_fairness,
             liveness_properties,
@@ -1477,7 +1568,7 @@ impl<'a> Lowerer<'a> {
     fn infer_seq_max_len(&self, seq_var: &str) -> usize {
         let mut found: Option<usize> = None;
         for d in &self.module.defs {
-            scan_seq_bound(&d.body, seq_var, &self.config.constants, &mut found);
+            scan_seq_bound(&d.body, seq_var, &self.constants, &mut found);
         }
         found.unwrap_or(4).max(1)
     }
@@ -1590,9 +1681,9 @@ impl<'a> Lowerer<'a> {
                 Ok((ty, choices))
             }
             Expr::Range { lo, hi } => {
-                let l = eval_const_u64(lo, &self.config.constants)
+                let l = eval_const_u64(lo, &self.constants)
                     .ok_or_else(|| format!("Unsupported Init range lo: {:?}", lo))?;
-                let h = eval_const_u64(hi, &self.config.constants)
+                let h = eval_const_u64(hi, &self.constants)
                     .ok_or_else(|| format!("Unsupported Init range hi: {:?}", hi))?;
                 let w = self.opts.int_width;
                 let choices: Vec<FlatExpr> = (l..=h)
@@ -1682,7 +1773,7 @@ impl<'a> Lowerer<'a> {
                 op: UnOp::Neg,
                 expr: inner,
             } => {
-                let v = eval_const_u64(inner, &self.config.constants)
+                let v = eval_const_u64(inner, &self.constants)
                     .ok_or_else(|| format!("Unsupported negative initial value: {:?}", expr))?;
                 let w = self.opts.int_width;
                 let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -1694,13 +1785,44 @@ impl<'a> Lowerer<'a> {
                     },
                 ))
             }
+            Expr::Ident(name) if matches!(self.constants.get(name), Some(ConstValue::Int(_))) => {
+                let ConstValue::Int(v) = self.constants.get(name).unwrap() else {
+                    unreachable!()
+                };
+                Ok((
+                    ScalarType::UInt(self.opts.int_width),
+                    FlatExpr::BitVecConst {
+                        value: *v,
+                        width: self.opts.int_width,
+                    },
+                ))
+            }
             Expr::Ident(name)
-                if matches!(
-                    self.config.constants.get(name),
-                    Some(ConstValue::ModelValue(_))
-                ) =>
+                if matches!(self.constants.get(name), Some(ConstValue::SignedInt(_))) =>
             {
-                let ConstValue::ModelValue(s) = self.config.constants.get(name).unwrap() else {
+                let ConstValue::SignedInt(v) = self.constants.get(name).unwrap() else {
+                    unreachable!()
+                };
+                let w = self.opts.int_width;
+                let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                Ok((
+                    ScalarType::SInt(w),
+                    FlatExpr::BitVecConst {
+                        value: (*v as u64) & mask,
+                        width: w,
+                    },
+                ))
+            }
+            Expr::Ident(name) if matches!(self.constants.get(name), Some(ConstValue::Bool(_))) => {
+                let ConstValue::Bool(b) = self.constants.get(name).unwrap() else {
+                    unreachable!()
+                };
+                Ok((ScalarType::Bool, FlatExpr::BoolConst(*b)))
+            }
+            Expr::Ident(name)
+                if matches!(self.constants.get(name), Some(ConstValue::ModelValue(_))) =>
+            {
+                let ConstValue::ModelValue(s) = self.constants.get(name).unwrap() else {
                     unreachable!()
                 };
                 if let Some(ScalarType::OptInt { width, .. }) = self.inferred_set_types.get(var_key)
@@ -1921,6 +2043,35 @@ impl<'a> Lowerer<'a> {
         domain: &Expr,
         env: &BTreeMap<String, EnvVal>,
     ) -> Result<Option<(Vec<String>, Vec<u64>)>, String> {
+        if let Expr::Ident(name) = domain {
+            if let Some(ConstValue::SetOfSets(sets)) = self.constants.get(name) {
+                let mut all_elems = BTreeSet::new();
+                for sub in sets {
+                    for e in sub {
+                        all_elems.insert(e.clone());
+                    }
+                }
+                let univ = self
+                    .finite_sets
+                    .values()
+                    .find(|u| all_elems.iter().all(|e| u.contains(e)))
+                    .cloned()
+                    .unwrap_or_else(|| all_elems.into_iter().collect());
+                if univ.len() <= 64 {
+                    let mut masks = Vec::with_capacity(sets.len());
+                    for sub in sets {
+                        let mut m = 0u64;
+                        for e in sub {
+                            if let Some(pos) = univ.iter().position(|u| u == e) {
+                                m |= 1u64 << pos;
+                            }
+                        }
+                        masks.push(m);
+                    }
+                    return Ok(Some((univ, masks)));
+                }
+            }
+        }
         let resolved = match domain {
             Expr::Ident(name) => {
                 if let Some(EnvVal::LocalOp(d)) = env.get(name) {
@@ -3068,8 +3219,8 @@ impl<'a> Lowerer<'a> {
             // Small constant integer range (e.g. `1..2`, `0..N-1`) -> unroll; large range -> symbolic input wire.
             Expr::Range { lo, hi } => {
                 if let (Some(l), Some(h)) = (
-                    eval_const_u64(lo, &self.config.constants),
-                    eval_const_u64(hi, &self.config.constants),
+                    eval_const_u64(lo, &self.constants),
+                    eval_const_u64(hi, &self.constants),
                 ) {
                     if h >= l && (h - l) <= 32 {
                         let mut out = Vec::new();
@@ -3364,8 +3515,8 @@ impl<'a> Lowerer<'a> {
                 _ => None,
             },
             Expr::Range { lo, hi } => {
-                let l = eval_const_u64(lo, &self.config.constants)?;
-                let h = eval_const_u64(hi, &self.config.constants)?;
+                let l = eval_const_u64(lo, &self.constants)?;
+                let h = eval_const_u64(hi, &self.constants)?;
                 if h >= l && (h - l) <= 64 {
                     Some((l..=h).map(|x| x.to_string()).collect())
                 } else {
@@ -4346,10 +4497,11 @@ impl<'a> Lowerer<'a> {
                 Some(EnvVal::Expr(e)) => self.try_resolve_static_elem(e, env),
                 Some(EnvVal::ClosureExpr(e, cenv)) => self.try_resolve_static_elem(e, cenv),
                 None => {
-                    if let Some(ConstValue::Int(v)) = self.config.constants.get(name) {
+                    if let Some(ConstValue::Int(v)) = self.constants.get(name) {
                         Some(v.to_string())
-                    } else if let Some(ConstValue::ModelValue(s)) = self.config.constants.get(name)
-                    {
+                    } else if let Some(ConstValue::SignedInt(v)) = self.constants.get(name) {
+                        Some(v.to_string())
+                    } else if let Some(ConstValue::ModelValue(s)) = self.constants.get(name) {
                         Some(s.clone())
                     } else if let Some(def) = self.defs.get(name) {
                         if def.params.is_empty() {
@@ -4697,12 +4849,20 @@ impl<'a> Lowerer<'a> {
                         EnvVal::FlatVal { expr, .. } => Ok(expr.clone()),
                     };
                 }
-                if let Some(cval) = self.config.constants.get(name) {
+                if let Some(cval) = self.constants.get(name) {
                     return match cval {
                         ConstValue::Int(v) => Ok(FlatExpr::BitVecConst {
                             value: *v,
                             width: self.opts.int_width,
                         }),
+                        ConstValue::SignedInt(v) => {
+                            let w = self.opts.int_width;
+                            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                            Ok(FlatExpr::BitVecConst {
+                                value: (*v as u64) & mask,
+                                width: w,
+                            })
+                        }
                         ConstValue::Bool(b) => Ok(FlatExpr::BoolConst(*b)),
                         ConstValue::ModelValue(s) => {
                             if let Some(ScalarType::OptInt { width, sentinel }) = set_hint {
@@ -4742,6 +4902,10 @@ impl<'a> Lowerer<'a> {
                             let full = (1u64 << elems.len()) - 1;
                             Ok(FlatExpr::BitVecConst { value: full, width })
                         }
+                        ConstValue::SetOfSets(_) => Err(format!(
+                            "Set-of-sets constant '{}' cannot be used as a scalar value directly",
+                            name
+                        )),
                     };
                 }
                 if let Some(elems) = self.finite_sets.get(name) {
@@ -5241,6 +5405,7 @@ impl<'a> Lowerer<'a> {
                 let mut clone_lowerer = Lowerer {
                     module: self.module,
                     config: self.config,
+                    constants: self.constants.clone(),
                     opts: self.opts.clone(),
                     defs: self.defs.clone(),
                     vars: self.vars.clone(),
@@ -6403,8 +6568,8 @@ impl<'a> Lowerer<'a> {
         // Dynamic integer range (e.g. `\E j \in 0..tpos : color[j] = "black"` in EWD840)
         if let Expr::Range { lo, hi } = domain {
             if let (Some(l), Some(h)) = (
-                eval_const_u64(lo, &self.config.constants),
-                eval_const_u64(hi, &self.config.constants),
+                eval_const_u64(lo, &self.constants),
+                eval_const_u64(hi, &self.constants),
             ) {
                 if h >= l && (h - l) <= 64 {
                     let mut acc = FlatExpr::BoolConst(is_forall);
@@ -6421,7 +6586,7 @@ impl<'a> Lowerer<'a> {
                     return Ok(acc);
                 }
             }
-            if let Some(l) = eval_const_u64(lo, &self.config.constants) {
+            if let Some(l) = eval_const_u64(lo, &self.constants) {
                 // Bound dynamic upper limit using the largest numeric element in finite_sets.
                 let max_hi = self
                     .finite_sets
@@ -7723,6 +7888,7 @@ fn eval_const_i128(expr: &Expr, constants: &BTreeMap<String, ConstValue>) -> Opt
         } => eval_const_i128(inner, constants).and_then(|v| v.checked_neg()),
         Expr::Ident(c) => match constants.get(c) {
             Some(ConstValue::Int(v)) => Some(*v as i128),
+            Some(ConstValue::SignedInt(v)) => Some(*v as i128),
             _ => None,
         },
         Expr::Binary { op, lhs, rhs } => {

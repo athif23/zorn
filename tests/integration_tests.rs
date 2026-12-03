@@ -2367,3 +2367,84 @@ CHECK_DEADLOCK FALSE
         other => panic!("Expected SyntaxSweep BuggyInv failure, got {:?}", other),
     }
 }
+
+#[test]
+fn test_cfg_overrides_set_of_sets_and_state_constraint() {
+    // Tests: `Nat <- NatOverride`, `None <- None` overriding unbounded `CHOOSE`,
+    // `Quorum = {{a1, a2}, {a2, a3}, {a1, a3}}`, and `CONSTRAINT` bounding an unbounded counter.
+    let tla = r#"
+---- MODULE CfgOverridesAndConstraint ----
+EXTENDS Naturals
+CONSTANTS Acceptor, Quorum, MaxN
+VARIABLES c, voted
+NatOverride == 0..MaxN
+None == CHOOSE v : v \notin Acceptor
+Init == c = 0 /\ voted = {}
+Step ==
+    \/ (c' = c + 1 /\ UNCHANGED voted)
+    \/ (\E Q \in Quorum : voted' = Q /\ UNCHANGED c)
+Next == Step
+Bound == c <= MaxN
+SafeInv == c <= MaxN
+BuggyInv == c < MaxN
+====
+"#;
+    let cfg_safe = "\
+CONSTANTS
+    Acceptor = {a1, a2, a3}
+    Quorum = {{a1, a2}, {a2, a3}, {a1, a3}}
+    MaxN = 3
+    Nat <- NatOverride
+    None <- None
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+INVARIANT SafeInv
+";
+    let flat_s = compile_inline(tla, cfg_safe, 8);
+    // c in 0..3 (4 values) * voted in {{}, {a1,a2}, {a2,a3}, {a1,a3}} (4 values) = 16 states!
+    for workers in [1, 4] {
+        match NativeEngine::new(&flat_s).check(&NativeOptions {
+            workers,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::ExhaustiveSafe(s) => assert_eq!(s.states_explored, 16),
+            other => panic!(
+                "Expected ExhaustiveSafe(16) with CONSTRAINT (workers={}), got {:?}",
+                workers, other
+            ),
+        }
+    }
+
+    // Negative: BuggyInv (c < 3) is violated at c = 3 (inside CONSTRAINT c <= 3)
+    let cfg_bug = "\
+CONSTANTS
+    Acceptor = {a1, a2, a3}
+    Quorum = {{a1, a2}, {a2, a3}, {a1, a3}}
+    MaxN = 3
+    Nat <- NatOverride
+    None <- None
+INIT Init
+NEXT Next
+CONSTRAINT Bound
+INVARIANT BuggyInv
+";
+    let flat_b = compile_inline(tla, cfg_bug, 8);
+    match NativeEngine::new(&flat_b).check(&NativeOptions {
+        workers: 4,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 4); // c = 0 -> 1 -> 2 -> 3
+        }
+        other => panic!(
+            "Expected BuggyInv failure inside CONSTRAINT, got {:?}",
+            other
+        ),
+    }
+}

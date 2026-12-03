@@ -452,6 +452,13 @@ impl<'a> NativeEngine<'a> {
 
                     self.for_each_enabled_u64(curr_word, |a_idx, next_word| {
                         had_enabled = true;
+                        if !self.transition_satisfies_constraints(
+                            &[curr_word],
+                            &[next_word],
+                            &empty_inputs,
+                        ) {
+                            return true;
+                        }
                         local_trans += 1;
 
                         if !self.action_prop_progs.is_empty() && curr_word != next_word {
@@ -822,6 +829,13 @@ impl<'a> NativeEngine<'a> {
 
                     self.for_each_enabled_u64(curr_word, |a_idx, next_word| {
                         had_enabled = true;
+                        if !self.transition_satisfies_constraints(
+                            &[curr_word],
+                            &[next_word],
+                            &empty_inputs,
+                        ) {
+                            return true;
+                        }
                         local_trans += 1;
 
                         if !self.action_prop_progs.is_empty() && curr_word != next_word {
@@ -1161,6 +1175,13 @@ impl<'a> NativeEngine<'a> {
                     let mut hit_overflow = false;
 
                     self.for_each_enabled_u64(curr_word, |a_idx, next_word| {
+                        if !self.transition_satisfies_constraints(
+                            &[curr_word],
+                            &[next_word],
+                            &empty_inputs,
+                        ) {
+                            return true;
+                        }
                         local_trans += 1;
 
                         if !self.action_prop_progs.is_empty() && curr_word != next_word {

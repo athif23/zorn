@@ -987,6 +987,10 @@ impl Parser {
                                 self.bump();
                                 constants.insert(cname, ConstValue::Bool(false));
                             }
+                            TokenKind::Ident(s) | TokenKind::Str(s) => {
+                                self.bump();
+                                constants.insert(cname, ConstValue::ModelValue(s));
+                            }
                             other => {
                                 return Err(format!(
                                     "Unsupported CONSTANT value {:?} in .cfg at {}:{}",

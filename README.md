@@ -66,6 +66,9 @@ cargo build --release
 # Two-Phase Commit (6 RMs, 50,816 states)
 zorn check examples/two_phase_commit.tla examples/two_phase_commit_6rm.cfg -workers auto
 
+# Lamport Paxos (tagged-union messages, -1 sentinels, dual SYMMETRY: 17,153 canonical states in ~0.23 s)
+zorn check examples/paxos.tla examples/paxos.cfg --int-width 8 -workers auto --low-mem
+
 # EWD840 termination detection with WF_vars liveness (786,942 states)
 zorn check benchmarks/specs/EWD840.tla benchmarks/specs/EWD840_N8.cfg --int-width 8 -workers auto
 
@@ -102,7 +105,7 @@ zorn compile <spec.tla> [<spec.cfg>] [-o <out.btor2>] [--int-width B]
 
 - **Structure & config:** `SPECIFICATION`, `INIT` / `NEXT`, `CHECK_DEADLOCK`, `SYMMETRY` (`Permutations(S)` and unions), `CONSTANTS`, `VARIABLES`, `LET ... IN` (including parametric local ops), `IF/THEN/ELSE`, `CASE ... [] OTHER -> ...`
 - **Expressions:** `CHOOSE`, `DOMAIN`, `UNION`, `ENABLED`, `<=>`, `=<`, `+`, `-`, `*`, `\div`, `%`, unary `-`, sequential primed references (`small' = small - (big' - big)`)
-- **Data types:** booleans, fixed-width integers (`--int-width B`), interned string enums, records, finite-domain maps (`[D |-> ...]` and `[D -> C]`), nested 2D maps, chained `EXCEPT`, bounded `Sequences` (`<<>>`, `Append`, `Len`, `Head`, `Tail`, `1..Len(s)`), and bitsets (`BitSet`, `IntBitSet`, `PairBitSet`, `SUBSET`, `Cardinality`, `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, set filters, set maps)
+- **Data types:** booleans, fixed-width unsigned/signed integers (`--int-width B`, including `-1` and `Option<Int>` sentinels), interned string/model-value enums, records, compile-time tagged-union message record sets (e.g., `Paxos` `msgs`), finite-domain maps (`[D |-> ...]` and `[D -> C]`), nested 2D maps, chained `EXCEPT`, bounded `Sequences` (`<<>>`, `Append`, `Len`, `Head`, `Tail`, `1..Len(s)`), and bitsets (`BitSet`, `IntBitSet`, `PairBitSet`, `SUBSET`, `Cardinality`, `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, set filters, set maps)
 - **Properties:** state invariants (`INVARIANTS`), deadlocks, two-state action properties (`[][P]_vars`), and liveness (`P ~> Q`, `[]<>Q`, quantified obligations) under `WF_vars` and `SF_vars`
 
 ## Documentation & Contributing

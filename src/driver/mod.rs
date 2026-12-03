@@ -160,6 +160,27 @@ fn decode_bits(bits: &str, ty: &ScalarType) -> String {
             }
         }
         ScalarType::UInt(_) => val.to_string(),
+        ScalarType::SInt(w) => {
+            let signed = if *w == 0 || *w >= 64 {
+                val as i64
+            } else {
+                let sh = 64 - *w;
+                ((val << sh) as i64) >> sh
+            };
+            signed.to_string()
+        }
+        ScalarType::OptInt { width, sentinel } => {
+            let sent_code = if *width >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << *width) - 1
+            };
+            if val == sent_code {
+                format!("\"{}\"", sentinel)
+            } else {
+                val.to_string()
+            }
+        }
         ScalarType::Enum(variants) => variants
             .get(val as usize)
             .map(|s| format!("\"{}\"", s))

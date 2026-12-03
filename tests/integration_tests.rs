@@ -1243,3 +1243,185 @@ PROPERTIES AllDone
         ),
     }
 }
+
+#[test]
+fn test_paxos_tagged_union_messages_and_symmetry_tlc_parity() {
+    let paxos_tla =
+        std::fs::read_to_string("examples/paxos.tla").expect("should read examples/paxos.tla");
+
+    // 1. Positive parity test (MaxBal = 1): exact match with TLC 2.19 both without and with SYMMETRY.
+    let cfg_bal1_nosym = "\
+CONSTANTS
+    Acceptor = {a1, a2, a3}
+    Value = {v1, v2}
+    None = None
+    MaxBal = 1
+INIT Init
+NEXT Next
+INVARIANTS TypeOK Agreement
+CHECK_DEADLOCK FALSE
+";
+    let flat_nosym = compile_inline(&paxos_tla, cfg_bal1_nosym, 8);
+    // BTOR2 structure must also stay valid for tagged-union Paxos with signed -1 comparisons.
+    let btor = emit_btor2(&flat_nosym);
+    validate_btor2_structure(&btor.text);
+    assert!(
+        btor.text.contains(" sgt ") || btor.text.contains(" sgte "),
+        "Expected signed BTOR2 comparisons for Paxos maxBal"
+    );
+
+    match NativeEngine::new(&flat_nosym).check(&NativeOptions {
+        workers: 4,
+        enable_por: false,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => {
+            assert_eq!(s.states_explored, 3_921);
+            assert_eq!(s.transitions_fired, 23_838);
+        }
+        other => panic!("Expected Paxos(MaxBal=1) 3,921 states, got {:?}", other),
+    }
+
+    let cfg_bal1_sym = "\
+CONSTANTS
+    Acceptor = {a1, a2, a3}
+    Value = {v1, v2}
+    None = None
+    MaxBal = 1
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANTS TypeOK Agreement
+CHECK_DEADLOCK FALSE
+";
+    let flat_sym = compile_inline(&paxos_tla, cfg_bal1_sym, 8);
+    assert!(flat_sym.symmetry.is_active());
+    let engine_sym = NativeEngine::new(&flat_sym);
+    for (workers, low_mem) in [(1, false), (4, false), (4, true)] {
+        match engine_sym.check(&NativeOptions {
+            workers,
+            low_mem,
+            check_deadlock: false,
+            ..NativeOptions::default()
+        }) {
+            NativeOutcome::ExhaustiveSafe(s) => {
+                assert_eq!(s.states_explored, 443);
+                assert_eq!(s.transitions_fired, 2_755);
+            }
+            other => panic!(
+                "Expected Paxos(MaxBal=1, SYMMETRY) 443 states (workers={}, low_mem={}), got {:?}",
+                workers, low_mem, other
+            ),
+        }
+    }
+
+    // 2. Negative soundness test: buggy Phase2a that ignores previously voted values in Q1bv
+    // must violate Agreement and produce a concrete counterexample trace under SYMMETRY.
+    let buggy_paxos = paxos_tla.replace(
+        "            /\\ \\/ Q1bv = {}\n               \\/ \\E m \\in Q1bv :\n                    /\\ m.mval = v\n                    /\\ \\A mm \\in Q1bv : m.mbal >= mm.mbal",
+        "            /\\ TRUE",
+    );
+    assert_ne!(buggy_paxos, paxos_tla, "bug injection should modify Paxos");
+    let flat_bug = compile_inline(&buggy_paxos, cfg_bal1_sym, 8);
+    match NativeEngine::new(&flat_bug).check(&NativeOptions {
+        workers: 4,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert!(
+                trace.len() >= 6,
+                "Expected multi-step concrete Agreement violation trace, got len {}",
+                trace.len()
+            );
+        }
+        other => panic!("Expected buggy Paxos to violate Agreement, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_signed_int_and_opt_int_sentinels_and_btor2() {
+    // Positive: signed -1 ballot sentinel + OptInt (0..2 \cup {None}) value sentinel.
+    let tla = r#"
+---- MODULE SignedOptInt ----
+EXTENDS Integers
+CONSTANTS None
+VARIABLES bal, val
+Init == bal = -1 /\ val \in (0..2) \cup {None}
+Bump ==
+    /\ bal < 2
+    /\ bal' = bal + 1
+    /\ val' = IF bal = -1 THEN 0 ELSE val
+Clear ==
+    /\ bal >= 0
+    /\ val # None
+    /\ val' = None
+    /\ UNCHANGED bal
+Next == Bump \/ Clear
+Inv ==
+    /\ bal >= -1
+    /\ bal <= 2
+    /\ (bal = -1 => bal < 0)
+    /\ (val = None \/ val <= 2)
+====
+"#;
+    let cfg = "\
+CONSTANTS
+    None = None
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+    let flat = compile_inline(tla, cfg, 8);
+    let btor = emit_btor2(&flat);
+    validate_btor2_structure(&btor.text);
+    assert!(btor.text.contains(" slt ") && btor.text.contains(" sgte "));
+
+    match NativeEngine::new(&flat).check(&NativeOptions {
+        workers: 2,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::ExhaustiveSafe(s) => assert!(s.states_explored >= 10),
+        other => panic!("Expected SignedOptInt ExhaustiveSafe, got {:?}", other),
+    }
+
+    // Negative: prove -1 is genuinely < 0 (not treated as unsigned 255 >= 0).
+    let neg_tla = r#"
+---- MODULE SignedNegCatch ----
+EXTENDS Integers
+VARIABLES bal
+Init == bal = -1
+Next == bal' = bal
+NonNegative == bal >= 0
+====
+"#;
+    let neg_cfg = "INIT Init\nNEXT Next\nINVARIANT NonNegative\nCHECK_DEADLOCK FALSE\n";
+    let neg_flat = compile_inline(neg_tla, neg_cfg, 8);
+    match NativeEngine::new(&neg_flat).check(&NativeOptions {
+        workers: 1,
+        check_deadlock: false,
+        ..NativeOptions::default()
+    }) {
+        NativeOutcome::Unsafe {
+            violated_property,
+            trace,
+            ..
+        } => {
+            assert_eq!(violated_property, "INVARIANT");
+            assert_eq!(trace.len(), 1);
+            assert_eq!(trace[0].1[0].1, "-1");
+        }
+        other => panic!(
+            "Expected SignedNegCatch to fail at Init with bal = -1, got {:?}",
+            other
+        ),
+    }
+}

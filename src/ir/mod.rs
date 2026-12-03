@@ -8,6 +8,13 @@ pub use lower::{lower_to_flat_ir, LowerOptions};
 pub enum ScalarType {
     Bool,
     UInt(u32),
+    /// Two's-complement signed integer of `width` bits (supports `-1` sentinels natively).
+    SInt(u32),
+    /// Unsigned integer with a reserved all-ones sentinel value (e.g. `Int \cup {None}`).
+    OptInt {
+        width: u32,
+        sentinel: String,
+    },
     Enum(Vec<String>),
     /// Finite bitmask set over a fixed ordered universe (e.g. `Targets = {"1", "2"}`).
     BitSet(Vec<String>),
@@ -24,7 +31,8 @@ impl ScalarType {
     pub fn bit_width(&self) -> u32 {
         match self {
             ScalarType::Bool => 1,
-            ScalarType::UInt(w) => *w,
+            ScalarType::UInt(w) | ScalarType::SInt(w) => *w,
+            ScalarType::OptInt { width, .. } => *width,
             ScalarType::Enum(variants) => {
                 let n = variants.len().max(2);
                 let mut bits = 0u32;
@@ -85,6 +93,10 @@ pub enum FlatBinOp {
     Ulte,
     Ugt,
     Ugte,
+    Slt(u32),
+    Slte(u32),
+    Sgt(u32),
+    Sgte(u32),
     Add,
     Sub,
     Mul,

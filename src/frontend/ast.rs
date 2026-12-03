@@ -166,6 +166,7 @@ pub enum Expr {
 pub enum ConstValue {
     Bool(bool),
     Int(u64),
+    ModelValue(String),
     ModelSet(Vec<String>),
 }
 

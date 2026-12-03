@@ -111,6 +111,10 @@ enum Inst {
     Ulte,
     Ugt,
     Ugte,
+    Slt(u8),
+    Slte(u8),
+    Sgt(u8),
+    Sgte(u8),
     Add(u64),
     Sub(u64),
     Mul(u64),
@@ -1319,6 +1323,26 @@ impl<'a> NativeEngine<'a> {
                     sp -= 1;
                     stack[sp - 1] = u64::from(stack[sp - 1] >= stack[sp]);
                 }
+                Inst::Slt(w) => {
+                    sp -= 1;
+                    stack[sp - 1] =
+                        u64::from(sign_extend(stack[sp - 1], w) < sign_extend(stack[sp], w));
+                }
+                Inst::Slte(w) => {
+                    sp -= 1;
+                    stack[sp - 1] =
+                        u64::from(sign_extend(stack[sp - 1], w) <= sign_extend(stack[sp], w));
+                }
+                Inst::Sgt(w) => {
+                    sp -= 1;
+                    stack[sp - 1] =
+                        u64::from(sign_extend(stack[sp - 1], w) > sign_extend(stack[sp], w));
+                }
+                Inst::Sgte(w) => {
+                    sp -= 1;
+                    stack[sp - 1] =
+                        u64::from(sign_extend(stack[sp - 1], w) >= sign_extend(stack[sp], w));
+                }
                 Inst::Add(mask) => {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].wrapping_add(stack[sp]) & mask;
@@ -1492,6 +1516,14 @@ impl<'a> NativeEngine<'a> {
                         }
                     }
                     ScalarType::UInt(_) => raw.to_string(),
+                    ScalarType::SInt(w) => sign_extend(raw, *w as u8).to_string(),
+                    ScalarType::OptInt { width, sentinel } => {
+                        if raw == width_mask(*width) {
+                            format!("\"{}\"", sentinel)
+                        } else {
+                            raw.to_string()
+                        }
+                    }
                     ScalarType::Enum(variants) => variants
                         .get(raw as usize)
                         .map(|s| format!("\"{}\"", s))
@@ -3700,6 +3732,16 @@ fn compile_fast_update(expr: &FlatExpr, code: &mut Vec<Inst>) -> FastUpdate {
     }
 }
 
+#[inline(always)]
+fn sign_extend(v: u64, w: u8) -> i64 {
+    if w == 0 || w >= 64 {
+        v as i64
+    } else {
+        let shift = 64 - w;
+        ((v << shift) as i64) >> shift
+    }
+}
+
 #[inline]
 fn width_mask(width: u32) -> u64 {
     if width >= 64 {
@@ -3779,6 +3821,10 @@ fn compile_expr_rel(expr: &FlatExpr, code: &mut Vec<Inst>, base: usize) {
                     FlatBinOp::Ulte => Inst::Ulte,
                     FlatBinOp::Ugt => Inst::Ugt,
                     FlatBinOp::Ugte => Inst::Ugte,
+                    FlatBinOp::Slt(w) => Inst::Slt(*w as u8),
+                    FlatBinOp::Slte(w) => Inst::Slte(*w as u8),
+                    FlatBinOp::Sgt(w) => Inst::Sgt(*w as u8),
+                    FlatBinOp::Sgte(w) => Inst::Sgte(*w as u8),
                     FlatBinOp::Add => Inst::Add(mask),
                     FlatBinOp::Sub => Inst::Sub(mask),
                     FlatBinOp::Mul => Inst::Mul(mask),
@@ -3906,6 +3952,26 @@ fn eval_temp_prog(
             Inst::Ugte => {
                 sp -= 1;
                 stack[sp - 1] = u64::from(stack[sp - 1] >= stack[sp]);
+            }
+            Inst::Slt(w) => {
+                sp -= 1;
+                stack[sp - 1] =
+                    u64::from(sign_extend(stack[sp - 1], w) < sign_extend(stack[sp], w));
+            }
+            Inst::Slte(w) => {
+                sp -= 1;
+                stack[sp - 1] =
+                    u64::from(sign_extend(stack[sp - 1], w) <= sign_extend(stack[sp], w));
+            }
+            Inst::Sgt(w) => {
+                sp -= 1;
+                stack[sp - 1] =
+                    u64::from(sign_extend(stack[sp - 1], w) > sign_extend(stack[sp], w));
+            }
+            Inst::Sgte(w) => {
+                sp -= 1;
+                stack[sp - 1] =
+                    u64::from(sign_extend(stack[sp - 1], w) >= sign_extend(stack[sp], w));
             }
             Inst::Add(m) => {
                 sp -= 1;

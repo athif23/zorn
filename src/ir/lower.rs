@@ -7844,7 +7844,6 @@ impl<'a> Lowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn lower_binary_op_arg(
         &self,
         op_arg: &Expr,

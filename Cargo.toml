@@ -4,7 +4,6 @@ version = "0.3.1"
 edition = "2021"
 license = "Apache-2.0"
 readme = "README.md"
-homepage = "https://github.com/athif23/zorn"
 repository = "https://github.com/athif23/zorn"
 description = "Fast, zero-dependency TLA+ compiler and verification engine (bit-packed parallel BFS, liveness, POR, and BTOR2/IC3)"
 keywords = ["tla", "model-checker", "formal-verification", "btor2", "ic3"]

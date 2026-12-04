@@ -6,6 +6,8 @@
 
 Zorn checks standard `.tla` and `.cfg` specifications standalone (no Java, TLC, or external build toolchain required) with zero custom syntax, so every spec stays 100% valid in TLC. It targets finite-shaped models (protocols, distributed algorithms, state machines) and fails closed on dynamically-typed TLA+ constructs rather than guessing.
 
+https://github.com/user-attachments/assets/2ad7dd12-b689-4712-a195-4ec95c91ef85
+
 ## Install
 
 ### Prebuilt Binaries (No Rust Required)
